@@ -1,13 +1,14 @@
 #!/bin/bash
 
 # ======================================================================
-# VPS 综合初始化与管理工具 (5.7 终极纯净版)
+# VPS 综合初始化与管理工具 (5.8 探针加固纯净版)
 # 包含 BBR 状态实时探测、极致排版与 Docker 引擎全栈管理
+# 修复：NAT/亚太机器公网 IP 与 ASN 探针超时、限流、双栈拖累及首启无 curl 死锁问题
 # 修复：Ookla Speedtest 静态 musl 解析器崩溃 (DoH+Hosts破壁直连与无痕还原)
 # 强化：Cloudflare Speed 完美容器化 (Host网络直通) 与原生 UA 伪装测速
 # 新增：Caddy 官方源 402 灾备方案与版本号状态展示
 # 升级：原生内嵌 Cloudflare DDNS 双模引擎 (兼容 API/Global + 自动建记录)
-# =====================================================================
+# ======================================================================
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -34,24 +35,7 @@ if [[ $EUID -ne 0 ]]; then
    exit 1
 fi
 
-# ==========================================
-# 获取 VPS 基础信息、网络与硬件状态 (缓存)
-# ==========================================
-# 网络 IP 抓取
-LOCAL_IP=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -v "127.0.0.1" | head -n 1)
-[[ -z "$LOCAL_IP" ]] && LOCAL_IP="未分配"
-PUBLIC_IPV4=$(curl -s4 --max-time 3 ifconfig.me || curl -s4 --max-time 3 api.ipify.org || echo "无法获取")
-PUBLIC_IPV6=$(curl -s6 --max-time 3 ifconfig.me || curl -s6 --max-time 3 ident.me || echo "无 IPv6")
-
-# 智能去重：如果内网 IP 与公网 IP 一致 (网卡直通)，则简化显示
-if [[ "$LOCAL_IP" == "$PUBLIC_IPV4" ]]; then
-    LOCAL_IP_STR="同公网 IPv4 (网卡直通)"
-else
-    LOCAL_IP_STR="$LOCAL_IP"
-fi
-
-# 系统与内核版本
-KERNEL_VER=$(uname -r)
+# 系统版本预检
 if [ -f /etc/os-release ]; then
     . /etc/os-release
     OS_ID=${ID}
@@ -63,46 +47,123 @@ else
     exit 1
 fi
 
-# 实时抓取 TCP 拥塞控制和队列算法状态
-TCP_CONG=$(sysctl net.ipv4.tcp_congestion_control 2>/dev/null | awk '{print $3}')
-TCP_QDISC=$(sysctl net.core.default_qdisc 2>/dev/null | awk '{print $3}')
-if [[ "$TCP_CONG" == "bbr" && "$TCP_QDISC" == "fq" ]]; then
-    KERNEL_EXTRA=" [BBR+FQ]"
-else
-    KERNEL_EXTRA=""
-fi
-KERNEL_DISPLAY="${KERNEL_VER}${KERNEL_EXTRA}"
+# ==========================================
+# 通用网络探针与硬件状态提取函数 (加固版)
+# ==========================================
+fetch_v4() {
+    local ip
+    for url in "https://api-ipv4.ip.sb/ip" "http://ip.sb" "https://api.ipify.org" "https://ipv4.icanhazip.com" "http://ifconfig.me/ip"; do
+        ip=$(curl -s4fL -A "Mozilla/5.0" --max-time 5 "$url" 2>/dev/null | tr -d '\r\n ')
+        if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    echo "无法获取"
+}
 
-# CPU 信息提取
-CPU_CORES=$(nproc 2>/dev/null || echo "1")
-# 提取模型名称并过滤掉冗余的商标和无意义词汇
-CPU_MODEL=$(awk -F: '/model name/ {name=$2} END {print name}' /proc/cpuinfo | sed 's/^[ \t]*//' | sed -e 's/(R)//g' -e 's/(TM)//g' -e 's/ CPU//g' -e 's/ Processor//g' -e 's/ \+/ /g')
-[[ -z "$CPU_MODEL" ]] && CPU_MODEL="Unknown"
+fetch_v6() {
+    local ip
+    for url in "https://api-ipv6.ip.sb/ip" "https://v6.ident.me" "https://ipv6.icanhazip.com"; do
+        ip=$(curl -s6fL -A "Mozilla/5.0" --max-time 4 "$url" 2>/dev/null | tr -d '\r\n ')
+        if [[ "$ip" == *:* ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    echo "无 IPv6"
+}
 
-# 强制截断防撑破边框 (限制型号最大显示长度为 28 个字符)
-if [ ${#CPU_MODEL} -gt 28 ]; then
-    CPU_MODEL="${CPU_MODEL:0:25}..."
-fi
+load_system_info() {
+    # 确保极简系统存在 curl 后再执行抓取
+    command -v curl >/dev/null 2>&1 || { apt-get update -y >/dev/null 2>&1 && apt-get install -y curl jq >/dev/null 2>&1; }
 
-CPU_INFO="${CPU_CORES} Core(s) | ${CPU_MODEL}"
+    # 网络 IP 抓取
+    LOCAL_IP=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -v "127.0.0.1" | head -n 1)
+    [[ -z "$LOCAL_IP" ]] && LOCAL_IP="未分配"
+    PUBLIC_IPV4=$(fetch_v4)
+    PUBLIC_IPV6=$(fetch_v6)
 
-# ASN 与地理位置智能探针
-IP_API=$(curl -s -m 3 "http://ip-api.com/line?fields=status,country,city,as" 2>/dev/null)
-if [[ $(echo "$IP_API" | sed -n '1p') == "success" ]]; then
-    IP_LOC="$(echo "$IP_API" | sed -n '2p') / $(echo "$IP_API" | sed -n '3p')"
-    IP_ASN=$(echo "$IP_API" | sed -n '4p')
-else
-    # 备用节点
-    IP_ASN=$(curl -s -m 3 ipinfo.io/org 2>/dev/null)
-    IP_LOC="$(curl -s -m 3 ipinfo.io/country 2>/dev/null) / $(curl -s -m 3 ipinfo.io/city 2>/dev/null)"
+    # 智能去重：如果内网 IP 与公网 IP 一致 (网卡直通)，则简化显示
+    if [[ "$LOCAL_IP" == "$PUBLIC_IPV4" ]]; then
+        LOCAL_IP_STR="同公网 IPv4 (网卡直通)"
+    else
+        LOCAL_IP_STR="$LOCAL_IP"
+    fi
+
+    # 内核与 BBR 状态实时抓取
+    KERNEL_VER=$(uname -r)
+    TCP_CONG=$(sysctl net.ipv4.tcp_congestion_control 2>/dev/null | awk '{print $3}')
+    TCP_QDISC=$(sysctl net.core.default_qdisc 2>/dev/null | awk '{print $3}')
+    if [[ "$TCP_CONG" == "bbr" && "$TCP_QDISC" == "fq" ]]; then
+        KERNEL_EXTRA=" [BBR+FQ]"
+    else
+        KERNEL_EXTRA=""
+    fi
+    KERNEL_DISPLAY="${KERNEL_VER}${KERNEL_EXTRA}"
+
+    # CPU 信息提取
+    CPU_CORES=$(nproc 2>/dev/null || echo "1")
+    CPU_MODEL=$(awk -F: '/model name/ {name=$2} END {print name}' /proc/cpuinfo | sed 's/^[ \t]*//' | sed -e 's/(R)//g' -e 's/(TM)//g' -e 's/ CPU//g' -e 's/ Processor//g' -e 's/ \+/ /g')
+    [[ -z "$CPU_MODEL" ]] && CPU_MODEL="Unknown"
+
+    # 强制截断防撑破边框 (限制型号最大显示长度为 28 个字符)
+    if [ ${#CPU_MODEL} -gt 28 ]; then
+        CPU_MODEL="${CPU_MODEL:0:25}..."
+    fi
+    CPU_INFO="${CPU_CORES} Core(s) | ${CPU_MODEL}"
+
+    # ASN 与地理位置智能探针 (三级容灾，兼容 NAT 共享 IP 限流与单栈环境)
+    IP_ASN=""
+    IP_LOC=""
+    local target_ip=""
+    [[ "$PUBLIC_IPV4" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && target_ip="$PUBLIC_IPV4"
+
+    # 节点 1: ip.sb GeoIP (亚太/台湾 NAT 最优，抗共享 IP 限流)
+    local geo_ipsb=""
+    if [[ -n "$target_ip" ]]; then
+        geo_ipsb=$(curl -s4fL -A "Mozilla/5.0" -m 5 "https://api.ip.sb/geoip/${target_ip}" 2>/dev/null)
+    else
+        geo_ipsb=$(curl -sfL -A "Mozilla/5.0" -m 5 "https://api.ip.sb/geoip" 2>/dev/null)
+    fi
+
+    if [[ -n "$geo_ipsb" ]] && echo "$geo_ipsb" | grep -q '"asn"'; then
+        local asn_num=$(echo "$geo_ipsb" | sed -n 's/.*"asn":[[:space:]]*\([0-9]*\).*/\1/p')
+        local asn_org=$(echo "$geo_ipsb" | sed -n 's/.*"asn_organization":[[:space:]]*"\([^"]*\)".*/\1/p')
+        local country=$(echo "$geo_ipsb" | sed -n 's/.*"country":[[:space:]]*"\([^"]*\)".*/\1/p')
+        local city=$(echo "$geo_ipsb" | sed -n 's/.*"city":[[:space:]]*"\([^"]*\)".*/\1/p')
+        [[ -n "$asn_num" ]] && IP_ASN="AS${asn_num} ${asn_org}"
+        [[ -n "$country" ]] && IP_LOC="${country}${city:+ / $city}"
+    fi
+
+    # 节点 2: ip-api.com 备用
+    if [[ -z "$IP_ASN" ]]; then
+        local ip_api=$(curl -s4fL -A "Mozilla/5.0" -m 5 "http://ip-api.com/line/${target_ip}?fields=status,country,city,as" 2>/dev/null)
+        if [[ $(echo "$ip_api" | sed -n '1p') == "success" ]]; then
+            local c_name=$(echo "$ip_api" | sed -n '2p')
+            local c_city=$(echo "$ip_api" | sed -n '3p')
+            IP_LOC="${c_name}${c_city:+ / $c_city}"
+            IP_ASN=$(echo "$ip_api" | sed -n '4p')
+        fi
+    fi
+
+    # 节点 3: ipinfo.io 兜底
+    if [[ -z "$IP_ASN" ]]; then
+        local info_path="${target_ip:+${target_ip}/}"
+        IP_ASN=$(curl -s4fL -A "Mozilla/5.0" -m 5 "https://ipinfo.io/${info_path}org" 2>/dev/null)
+        local c_code=$(curl -s4fL -A "Mozilla/5.0" -m 5 "https://ipinfo.io/${info_path}country" 2>/dev/null)
+        local c_city=$(curl -s4fL -A "Mozilla/5.0" -m 5 "https://ipinfo.io/${info_path}city" 2>/dev/null)
+        [[ -n "$c_code" ]] && IP_LOC="${c_code}${c_city:+ / $c_city}"
+    fi
+
     [[ -z "$IP_ASN" ]] && IP_ASN="Unknown ASN"
     [[ -z "$IP_LOC" || "$IP_LOC" == " / " ]] && IP_LOC="Unknown Location"
-fi
 
-# 强制截断超长 ASN 名称防撑破边框 (限制最大显示长度为 38 个字符)
-if [ ${#IP_ASN} -gt 38 ]; then
-    IP_ASN="${IP_ASN:0:35}..."
-fi
+    # 强制截断超长 ASN 名称防撑破边框 (限制最大显示长度为 38 个字符)
+    if [ ${#IP_ASN} -gt 38 ]; then
+        IP_ASN="${IP_ASN:0:35}..."
+    fi
+}
 
 # ==========================================
 # 初始化与环境配置
@@ -213,7 +274,7 @@ EOF
                 fi
                 rm -f /etc/modprobe.d/blacklist-ipv6.conf
                 sysctl --system > /dev/null 2>&1
-                PUBLIC_IPV6=$(curl -s6 --max-time 3 ifconfig.me || curl -s6 --max-time 3 ident.me || echo "无 IPv6")
+                PUBLIC_IPV6=$(fetch_v6)
                 echo -e "${GREEN}IPv6 已恢复开启！${RESET}"
                 echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             0) return ;;
@@ -365,7 +426,14 @@ manage_kernel() {
                 continue
                 ;;
             4) purge_unused_kernels; echo "" && read -n 1 -s -r -p "按任意键返回..."; continue ;;
-            0) KERNEL_VER=$(uname -r); return ;;
+            0)
+                KERNEL_VER=$(uname -r)
+                TCP_CONG=$(sysctl net.ipv4.tcp_congestion_control 2>/dev/null | awk '{print $3}')
+                TCP_QDISC=$(sysctl net.core.default_qdisc 2>/dev/null | awk '{print $3}')
+                [[ "$TCP_CONG" == "bbr" && "$TCP_QDISC" == "fq" ]] && KERNEL_EXTRA=" [BBR+FQ]" || KERNEL_EXTRA=""
+                KERNEL_DISPLAY="${KERNEL_VER}${KERNEL_EXTRA}"
+                return
+                ;;
             *) echo -e "${RED}无效选择${RESET}"; sleep 1; continue ;;
         esac
 
@@ -426,7 +494,7 @@ manage_caddy() {
         clear
         echo -e "${CYAN}=============== EasyCaddy 反向代理管理 ===============${RESET}"
         
-        # 核心改进：自动提取 Caddy 版本号
+        # 自动提取 Caddy 版本号
         local caddy_ver=""
         if check_caddy_installed; then
             caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
@@ -778,7 +846,7 @@ menu_security() {
 }
 
 # ==========================================
-# [6] 测试与探针 (修复版：已加入 YABS & Bench.sh)
+# [6] 测试与探针 (已加入 YABS & Bench.sh)
 # ==========================================
 run_network_tests() {
     while true; do
@@ -853,7 +921,7 @@ set_dns() {
 }
 
 # ==========================================
-# [3] 实用工具箱 (已剥离 YABS / Bench，专属网络工具)
+# [3] 实用工具箱 (专属网络工具)
 # ==========================================
 manage_tools() {
     while true; do
@@ -1022,7 +1090,7 @@ manage_tools() {
                             apt-get update -y >/dev/null 2>&1 && apt-get install -y python3 >/dev/null 2>&1
                         fi
 
-                        # 编写高精度本地节点直连测速脚本 (支持绕过主站 403，直接就近匹配台湾 Chief/Hinet、香港、日本、新、美欧等真实 Ookla 节点)
+                        # 高精度本地节点直连测速脚本 (支持绕过主站 403，直接就近匹配真实 Ookla 节点)
                         cat > /root/.vps_speedtest/direct_ookla.py << 'EOF'
 import urllib.request, urllib.parse, ssl, json, time, sys, socket, concurrent.futures
 
@@ -1038,7 +1106,6 @@ HEADERS = {
     "Origin": "https://www.speedtest.net"
 }
 
-# 亚太与全球核心地区黄金 Ookla 节点池 (当主站 API 403 时，自动按延迟毫秒级优选最近本地节点，含台北 Chief Telecom 3967 等)
 FALLBACK_SERVERS = [
     {"id": "3967", "name": "Taipei", "sponsor": "Chief Telecom", "host": "tp-speedtest.chief.com.tw:8080", "url": "http://tp-speedtest.chief.com.tw:8080/speedtest/upload.php"},
     {"id": "18445", "name": "Taipei", "sponsor": "Chunghwa Mobile", "host": "speedtest.chtm.hinet.net:8080", "url": "http://speedtest.chtm.hinet.net:8080/speedtest/upload.php"},
@@ -1052,7 +1119,6 @@ FALLBACK_SERVERS = [
 ]
 
 def get_servers():
-    # 尝试使用伪装浏览器头从 Speedtest JSON API 拉取本地最近节点列表
     for api in [
         "https://www.speedtest.net/api/js/servers?engine=js&limit=10&https_functional=true",
         "https://c.speedtest.net/speedtest-servers-static.php"
@@ -1104,7 +1170,6 @@ def run():
     print(f"      Server: {best.get('sponsor')} - {best.get('name')} (id: {best.get('id')})")
     print(f"Idle Latency:   {best_ping:6.2f} ms   (jitter: {best_jitter:.2f}ms)")
 
-    # 多线程并发下载测试 (拉取 Ookla 节点 4000x4000 测速块)
     dl_urls = [f"{base_url}/random4000x4000.jpg?x={time.time()}_{i}" for i in range(8)]
     dl_bytes = 0
     t_start = time.perf_counter()
@@ -1126,10 +1191,9 @@ def run():
     dl_mbps = (dl_bytes * 8) / (dl_time * 1_000_000)
     print(f"    Download: {dl_mbps:8.2f} Mbps (data used: {dl_bytes/1048576:.1f} MB)")
 
-    # 多线程并发上传测试
     up_url = best.get("url", f"{base_url}/upload.php")
     up_bytes = 0
-    payload = b"0" * (1024 * 1024 * 2) # 2MB per post
+    payload = b"0" * (1024 * 1024 * 2)
     t_start = time.perf_counter()
     def up_worker(_):
         nonlocal up_bytes
@@ -1472,7 +1536,7 @@ EOF
 }
 
 # ==========================================
-# [7] 全新强化模块：Docker 引擎与容器综合管理
+# [7] Docker 引擎与容器综合管理
 # ==========================================
 install_docker() {
     while true; do
@@ -1847,7 +1911,7 @@ main_menu() {
 
         clear
         echo -e "${MAGENTA}=========================================================${RESET}"
-        echo -e "${CYAN}             VPS 综合环境配置管理工具 5.7                     ${RESET}"
+        echo -e "${CYAN}             VPS 综合环境配置管理工具 5.8                     ${RESET}"
         echo -e "${MAGENTA}=========================================================${RESET}"
         echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME}${RESET}"
         echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
@@ -1889,8 +1953,9 @@ main_menu() {
 }
 
 # ==========================================
-# 启动顺序
+# 启动顺序 (先执行初始化与内核清理，再加载系统与网络探针)
 # ==========================================
 auto_init
 check_kernel_cleanup
+load_system_info
 main_menu
