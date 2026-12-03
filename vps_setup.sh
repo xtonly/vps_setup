@@ -557,12 +557,12 @@ EOF
 menu_system_base() {
     while true; do
         clear
-        echo -e "${CYAN}============== [1] 系统基础设置 ==============${RESET}"
+        echo -e "${CYAN}================= [1] 系统基础设置 =================${RESET}"
         echo "  1. 修改 系统主机名 (Hostname)"
         echo "  2. 管理 Swap 虚拟内存 (创建 / 修改 / 删除系统自带)"
         echo "  3. 管理 IPv6 状态 (加固禁用 / 恢复)"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}==============================================${RESET}"
+        echo -e "${MAGENTA}====================================================${RESET}"
         read -p "请选择 [0-3]: " choice
         case "$choice" in
             1) setup_hostname ;;
