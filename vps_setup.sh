@@ -342,14 +342,14 @@ remove_single_swap_item() {
 manage_swap() {
     while true; do
         clear
-        echo -e "${CYAN}================ Swap 虚拟内存综合管理 ================${RESET}"
+        echo -e "${CYAN}=================== Swap 虚拟内存综合管理 ===================${RESET}"
         local swap_lines=()
         mapfile -t swap_lines < <(awk 'NR>1 {print $1, $2, int($3/1024), int($4/1024)}' /proc/swaps 2>/dev/null)
 
         local cur_swappiness
         cur_swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo "60")
         echo -e " ${BLUE}Swappiness 权重:${RESET} ${WHITE}${cur_swappiness}${RESET} (数值越小越优先使用物理内存)"
-        echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+        echo -e "${MAGENTA}-------------------------------------------------------------${RESET}"
 
         if [ ${#swap_lines[@]} -eq 0 ]; then
             echo -e " ${YELLOW}当前状态: 系统中未启用任何 Swap 虚拟内存${RESET}"
@@ -364,13 +364,13 @@ manage_swap() {
             done
         fi
 
-        echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+        echo -e "${MAGENTA}-------------------------------------------------------------${RESET}"
         echo "  1. 创建 / 修改 Swap 容量 (自动清理旧 Swap 文件防叠加)"
         echo "  2. 彻底删除所有 Swap (支持清理系统自带 /swap.img 等)"
         echo "  3. 按序号单独删除指定 Swap 项"
         echo "  4. 调整 vm.swappiness 积极度参数 (推荐 VPS 设为 10)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}=======================================================${RESET}"
+        echo -e "${MAGENTA}=============================================================${RESET}"
         read -p "请选择操作 [0-4]: " sw_choice
 
         case "$sw_choice" in
