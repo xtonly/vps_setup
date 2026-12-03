@@ -2,13 +2,15 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合初始化与管理工具 (5.9 全栈联动终极版)
+# VPS 综合初始化与管理工具 (6.0 全栈联动终极版)
 # 包含 BBR 状态实时探测、极致排版与 Docker 引擎全栈管理
 # 联动修复：UFW 启用时自动识别并放行已安装的 E-Shoes 节点端口 (TCP/UDP)
 # 联动修复：系统禁用/恢复 IPv6 时自动同步切换 E-Shoes 监听栈 ([::] <-> 0.0.0.0) 防 Panic
 # 联动修复：精准替换 E-Shoes 默认加密常量，兼容双栈拉取与脚本完整性校验
 # 系统修复：修复 Debian 12/13 无 auth.log 导致 Fail2Ban 启动崩溃 (启用 systemd 后端)
 # 系统修复：SSH 改端口兼容 ssh/sshd 与 socket 激活，禁密码前强制校验公钥防锁死
+# 系统增强：全局注入 APT/DPkg 120s 锁等待机制，彻底规避新机后台自动更新占锁中断
+# 系统增强：独立 Swap 综合管理面板，支持全盘探测、防叠加重建、一键/按序号删除自带 Swap
 # 工具强化：Caddy/TCPing/LibreSpeed 新增 GitHub API 403 限流免鉴权兜底提取
 # ======================================================================
 
@@ -37,6 +39,11 @@ SHOES_ENV_FILE="/etc/shoes/.env"
 if [[ $EUID -ne 0 ]]; then
    echo -e "${RED}错误：请使用 root 用户运行此脚本${RESET}"
    exit 1
+fi
+
+# 自动等待后台 apt/dpkg 锁释放（最长等待 120 秒），避免刚开机的 VPS 初始化占锁报错中断
+if [ -d /etc/apt/apt.conf.d ]; then
+    echo 'DPkg::Lock::Timeout "120";' > /etc/apt/apt.conf.d/99-lock-timeout 2>/dev/null || true
 fi
 
 # 系统版本预检
@@ -259,36 +266,224 @@ EOF
 }
 
 # ==========================================
-# 模块 1：系统基础设置 (Hostname/Swap/IPv6 + Shoes 联动)
+# 模块 1：系统基础设置 (Hostname / Swap 全能管理 / IPv6 + Shoes 联动)
 # ==========================================
-setup_hostname_swap() {
+setup_hostname() {
     clear
-    echo -e "${CYAN}========= 主机名与虚拟内存设置 =========${RESET}"
-    read -p "请输入新的主机名 (直接回车跳过设置): " new_hostname
+    local cur_hostname
+    cur_hostname=$(hostname)
+    echo -e "${CYAN}================ 系统主机名 (Hostname) 设置 ================${RESET}"
+    echo -e " ${BLUE}当前主机名:${RESET} ${GREEN}${cur_hostname}${RESET}"
+    echo -e "${MAGENTA}------------------------------------------------------------${RESET}"
+    read -p "请输入新的主机名 (输入 0 或直接回车取消返回): " new_hostname
     new_hostname=$(echo "$new_hostname" | tr -d '[:space:]')
-    if [ -n "$new_hostname" ]; then
-        hostnamectl set-hostname "$new_hostname"
-        if grep -q "^127\.0\.1\.1" /etc/hosts 2>/dev/null; then
-            sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t$new_hostname/g" /etc/hosts
-        else
-            echo -e "127.0.1.1\t$new_hostname" >> /etc/hosts
-        fi
-        echo -e "${GREEN}主机名已成功设置为: $new_hostname (已同步更新 /etc/hosts 防 sudo 卡顿)${RESET}"
+
+    if [[ -z "$new_hostname" || "$new_hostname" == "0" ]]; then
+        return
     fi
 
-    echo -e "\n${YELLOW}[2/2] Swap 虚拟内存设置${RESET}"
-    read -p "请输入需要创建的 Swap 大小 (单位 MB，如 1024。直接回车跳过): " swap_size
-    if [[ "$swap_size" =~ ^[0-9]+$ && "$swap_size" -gt 0 ]]; then
-        if grep -q "/swapfile" /proc/swaps; then swapoff /swapfile; fi
-        rm -f /swapfile
-
-        fallocate -l ${swap_size}M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=$swap_size status=progress
-        chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
-        if ! grep -q "/swapfile" /etc/fstab; then echo "/swapfile none swap sw 0 0" >> /etc/fstab; fi
-        echo -e "${GREEN}Swap 设置完成！当前状态：${RESET}"
-        free -m
+    hostnamectl set-hostname "$new_hostname"
+    if grep -q "^127\.0\.1\.1" /etc/hosts 2>/dev/null; then
+        sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t$new_hostname/g" /etc/hosts
+    else
+        echo -e "127.0.1.1\t$new_hostname" >> /etc/hosts
     fi
+    echo -e "${GREEN}主机名已成功设置为: $new_hostname (已同步更新 /etc/hosts 防 sudo 卡顿)${RESET}"
     echo "" && read -n 1 -s -r -p "按任意键返回..."
+}
+
+# 辅助函数：安全卸载并彻底移除单个 Swap 项 (兼容任意路径 file 及 partition)
+remove_single_swap_item() {
+    local sw_path="$1"
+    local sw_type="$2"
+
+    # 内存安全预检：确保可用物理内存足够容纳已用 Swap，避免触发 OOM
+    local avail_mem_kb used_swap_kb
+    avail_mem_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 9999999)
+    used_swap_kb=$(awk -v p="$sw_path" '$1==p {print $4}' /proc/swaps 2>/dev/null || echo 0)
+
+    if [[ "$used_swap_kb" -gt "$avail_mem_kb" ]]; then
+        echo -e "${RED}拦截：当前可用物理内存 ($((avail_mem_kb/1024)) MB) 小于该 Swap 已用数据 ($((used_swap_kb/1024)) MB)，强行关闭可能导致系统死机，请先释放内存或重启后再删！${RESET}"
+        return 1
+    fi
+
+    echo -e "${YELLOW}--> 正在卸载 Swap: ${sw_path} ...${RESET}"
+    if awk 'NR>1 {print $1}' /proc/swaps 2>/dev/null | grep -qxF "$sw_path"; then
+        if ! swapoff "$sw_path"; then
+            echo -e "${RED}卸载 ${sw_path} 失败！${RESET}"
+            return 1
+        fi
+    fi
+
+    # 备份并清理 /etc/fstab 中的自动挂载配置 (保留最近1份 .bak)
+    cp -a /etc/fstab /etc/fstab.bak 2>/dev/null || true
+    awk -v target="$sw_path" '
+        $1 == target && ($3 == "swap" || $2 == "swap") { next }
+        { print }
+    ' /etc/fstab > /etc/fstab.tmp && mv /etc/fstab.tmp /etc/fstab
+
+    # 如果是文件型 Swap (如 /swapfile, /swap.img, /var/swap 等)，删除物理文件释放硬盘
+    if [[ "$sw_type" == "file" || -f "$sw_path" ]] && [[ ! -b "$sw_path" ]]; then
+        rm -f "$sw_path"
+        echo -e "${GREEN}已成功卸载并删除物理文件: ${sw_path}${RESET}"
+    else
+        echo -e "${GREEN}已成功停用 Swap 分区并移除开机自动挂载: ${sw_path} (块设备分区本身已安全保留)${RESET}"
+    fi
+
+    # 若清理的是云镜像常见的 /swap.img，顺手检查并禁用 cloud-init 中的 swap 配置防重建
+    if [[ "$sw_path" == "/swap.img" ]] && [ -d /etc/cloud/cloud.cfg.d ]; then
+        grep -rl "swap:" /etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d/ 2>/dev/null | while read -r cfg; do
+            sed -i 's/^[[:space:]]*size:[[:space:]].*/  size: 0/' "$cfg" 2>/dev/null || true
+        done
+    fi
+    return 0
+}
+
+manage_swap() {
+    while true; do
+        clear
+        echo -e "${CYAN}================ Swap 虚拟内存综合管理 ================${RESET}"
+        local swap_lines=()
+        mapfile -t swap_lines < <(awk 'NR>1 {print $1, $2, int($3/1024), int($4/1024)}' /proc/swaps 2>/dev/null)
+
+        local cur_swappiness
+        cur_swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo "60")
+        echo -e " ${BLUE}Swappiness 权重:${RESET} ${WHITE}${cur_swappiness}${RESET} (数值越小越优先使用物理内存)"
+        echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+
+        if [ ${#swap_lines[@]} -eq 0 ]; then
+            echo -e " ${YELLOW}当前状态: 系统中未启用任何 Swap 虚拟内存${RESET}"
+        else
+            echo -e " ${BLUE}序号  路径名称            类型        总大小      已使用${RESET}"
+            local idx=0
+            for line in "${swap_lines[@]}"; do
+                idx=$((idx+1))
+                local s_name s_type s_size s_used
+                read -r s_name s_type s_size s_used <<< "$line"
+                printf "  ${WHITE}%-4s${RESET} %-19s %-11s ${GREEN}%-11s${RESET} ${YELLOW}%s${RESET}\n" "[${idx}]" "$s_name" "$s_type" "${s_size} MB" "${s_used} MB"
+            done
+        fi
+
+        echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+        echo "  1. 创建 / 修改 Swap 容量 (自动清理旧 Swap 文件防叠加)"
+        echo "  2. 彻底删除所有 Swap (支持清理系统自带 /swap.img 等)"
+        echo "  3. 按序号单独删除指定 Swap 项"
+        echo "  4. 调整 vm.swappiness 积极度参数 (推荐 VPS 设为 10)"
+        echo "  0. 返回上一级"
+        echo -e "${MAGENTA}=======================================================${RESET}"
+        read -p "请选择操作 [0-4]: " sw_choice
+
+        case "$sw_choice" in
+            1)
+                echo ""
+                read -p "请输入目标 Swap 大小 (单位 MB，如 1024 代表 1GB，输入 0 取消): " swap_size
+                swap_size=$(echo "$swap_size" | tr -d '[:space:]')
+                if [[ "$swap_size" == "0" || -z "$swap_size" ]]; then
+                    continue
+                elif [[ ! "$swap_size" =~ ^[0-9]+$ || "$swap_size" -lt 64 ]]; then
+                    echo -e "${RED}输入无效！请输入不小于 64 的纯数字 (单位 MB)。${RESET}"
+                    sleep 1.5
+                    continue
+                fi
+
+                # 检查根目录剩余空间 (预留至少 200MB 缓冲防塞满磁盘)
+                local free_disk_mb
+                free_disk_mb=$(df -m / | awk 'NR==2 {print $4}')
+                local reclaim_mb=0
+                for line in "${swap_lines[@]}"; do
+                    local s_name s_type s_size _
+                    read -r s_name s_type s_size _ <<< "$line"
+                    [[ "$s_type" == "file" ]] && reclaim_mb=$((reclaim_mb + s_size))
+                done
+                if (( free_disk_mb + reclaim_mb < swap_size + 200 )); then
+                    echo -e "${RED}错误：根目录可用磁盘空间不足 (${free_disk_mb} MB)，无法安全分配 ${swap_size} MB 的 Swap！${RESET}"
+                    echo "" && read -n 1 -s -r -p "按任意键返回..."
+                    continue
+                fi
+
+                # 先清理所有现有的 file 类型 Swap (包括 /swapfile, /swap.img 等)，防止双份叠加！
+                local clean_ok=1
+                for line in "${swap_lines[@]}"; do
+                    local s_name s_type _ _
+                    read -r s_name s_type _ _ <<< "$line"
+                    if [[ "$s_type" == "file" ]]; then
+                        remove_single_swap_item "$s_name" "$s_type" || { clean_ok=0; break; }
+                    fi
+                done
+                if [[ "$clean_ok" -eq 0 ]]; then
+                    echo "" && read -n 1 -s -r -p "按任意键返回..."
+                    continue
+                fi
+                rm -f /swapfile
+
+                echo -e "${YELLOW}--> 正在使用 dd 分配 ${swap_size} MB 连续磁盘块 (避免文件空洞报错)...${RESET}"
+                if dd if=/dev/zero of=/swapfile bs=1M count="$swap_size" status=progress && \
+                   chmod 600 /swapfile && \
+                   mkswap /swapfile >/dev/null && \
+                   swapon /swapfile; then
+                    grep -qE "^/swapfile[[:space:]]" /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab
+                    echo -e "\n${GREEN}Swap 已成功设置为 ${swap_size} MB！当前内存状态：${RESET}"
+                    free -h
+                else
+                    rm -f /swapfile
+                    echo -e "${RED}Swap 创建或挂载失败！可能是虚拟化架构限制 (如 OpenVZ/LXC 容器不支持宿主机外挂 Swap)。${RESET}"
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
+            2)
+                if [ ${#swap_lines[@]} -eq 0 ]; then
+                    sed -i '\|/swapfile|d; \|/swap.img|d' /etc/fstab 2>/dev/null || true
+                    rm -f /swapfile /swap.img
+                    echo -e "${YELLOW}当前没有运行中的 Swap，已顺手清理可能残留的挂载项。${RESET}"
+                else
+                    read -p "确认要卸载并彻底删除当前全部 ${#swap_lines[@]} 个 Swap 吗？(y/n): " yn
+                    if [[ "$yn" =~ ^[Yy]$ ]]; then
+                        for line in "${swap_lines[@]}"; do
+                            local s_name s_type _ _
+                            read -r s_name s_type _ _ <<< "$line"
+                            remove_single_swap_item "$s_name" "$s_type"
+                        done
+                        echo -e "\n${GREEN}全部清理完毕！当前内存状态：${RESET}"
+                        free -h
+                    fi
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
+            3)
+                if [ ${#swap_lines[@]} -eq 0 ]; then
+                    echo -e "${YELLOW}当前没有任何活跃的 Swap 可供删除。${RESET}"
+                    sleep 1.2
+                    continue
+                fi
+                read -p "请输入要删除的 Swap 序号 [1-${#swap_lines[@]}] (输入 0 取消): " del_idx
+                if [[ "$del_idx" == "0" || -z "$del_idx" ]]; then
+                    continue
+                elif [[ "$del_idx" =~ ^[1-9][0-9]*$ ]] && (( del_idx <= ${#swap_lines[@]} )); then
+                    local target_line="${swap_lines[$((del_idx-1))]}"
+                    local t_name t_type _ _
+                    read -r t_name t_type _ _ <<< "$target_line"
+                    remove_single_swap_item "$t_name" "$t_type"
+                else
+                    echo -e "${RED}序号输入无效！${RESET}"
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
+            4)
+                read -p "请输入新的 vm.swappiness 值 [0-100，推荐 10，输入回车取消]: " new_swp
+                if [[ "$new_swp" =~ ^[0-9]+$ ]] && (( new_swp >= 0 && new_swp <= 100 )); then
+                    mkdir -p /etc/sysctl.d
+                    echo "vm.swappiness = ${new_swp}" > /etc/sysctl.d/99-swappiness.conf
+                    sysctl -w vm.swappiness="$new_swp" >/dev/null 2>&1
+                    echo -e "${GREEN}vm.swappiness 已持久化设置为 ${new_swp}！${RESET}"
+                elif [[ -n "$new_swp" ]]; then
+                    echo -e "${RED}请输入 0 到 100 之间的整数！${RESET}"
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
+            0) return ;;
+            *) echo -e "${RED}无效选择${RESET}" && sleep 1 ;;
+        esac
+    done
 }
 
 # 联动辅助：同步切换 E-Shoes 的监听地址栈防止内核禁用 IPv6 后 Shoes 崩溃
@@ -363,14 +558,16 @@ menu_system_base() {
     while true; do
         clear
         echo -e "${CYAN}============== [1] 系统基础设置 ==============${RESET}"
-        echo "  1. 设置 主机名 (Hostname) 与 Swap 虚拟内存"
-        echo "  2. 管理 IPv6 状态 (加固禁用 / 恢复)"
+        echo "  1. 修改 系统主机名 (Hostname)"
+        echo "  2. 管理 Swap 虚拟内存 (创建 / 修改 / 删除系统自带)"
+        echo "  3. 管理 IPv6 状态 (加固禁用 / 恢复)"
         echo "  0. 返回主菜单"
         echo -e "${MAGENTA}==============================================${RESET}"
-        read -p "请选择: " choice
+        read -p "请选择 [0-3]: " choice
         case "$choice" in
-            1) setup_hostname_swap ;;
-            2) manage_ipv6 ;;
+            1) setup_hostname ;;
+            2) manage_swap ;;
+            3) manage_ipv6 ;;
             0) return ;;
             *) echo -e "${RED}无效选择${RESET}" && sleep 1 ;;
         esac
@@ -2187,7 +2384,7 @@ main_menu() {
 
         clear
         echo -e "${MAGENTA}=========================================================${RESET}"
-        echo -e "${CYAN}             VPS 综合环境配置管理工具 5.9                     ${RESET}"
+        echo -e "${CYAN}             VPS 综合环境配置管理工具 6.0                     ${RESET}"
         echo -e "${MAGENTA}=========================================================${RESET}"
         echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME}${RESET}"
         echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
