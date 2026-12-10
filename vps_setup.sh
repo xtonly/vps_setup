@@ -1384,9 +1384,9 @@ menu_services() {
     done
 }
 
-# ==========================================
+# ========================================================
 # 模块 4：综合安全防御 (UFW 联动 Shoes / F2B systemd / SSH 防锁死)
-# ==========================================
+# ========================================================
 get_current_ssh_port() {
     local port=""
     if systemctl is-active --quiet ssh.socket 2>/dev/null; then
@@ -1530,16 +1530,16 @@ manage_ufw() {
         else
             ufw_status="${RED}未安装/未启用${RESET}"
         fi
-        echo -e "${CYAN}============= UFW 防火墙管理 =============${RESET}"
+        echo -e "${CYAN}==================== UFW 防火墙管理 ====================${RESET}"
         echo -e " ${BLUE}状态:${RESET} $ufw_status"
-        echo -e "${MAGENTA}------------------------------------------${RESET}"
+        echo -e "${MAGENTA}--------------------------------------------------------${RESET}"
         echo "  1. 一键安装启用 (含 SSH 底层护盾 + 自动放行 E-Shoes)"
         echo "  2. 放行端口 (Allow)"
         echo "  3. 封禁端口 (Deny)"
         echo "  4. 查看与删除规则"
         echo "  5. 彻底卸载 UFW"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}==========================================${RESET}"
+        echo -e "${MAGENTA}========================================================${RESET}"
         read -p "  选择: " act
         case "$act" in
             1)
@@ -1592,15 +1592,15 @@ manage_fail2ban() {
         clear
         local f2b_status
         if systemctl is-active fail2ban >/dev/null 2>&1; then f2b_status="${GREEN}运行中${RESET}"; else f2b_status="${RED}未安装/未启用${RESET}"; fi
-        echo -e "${CYAN}============= Fail2Ban 防爆破 =============${RESET}"
+        echo -e "${CYAN}==================== Fail2Ban 防爆破 ====================${RESET}"
         echo -e " ${BLUE}状态:${RESET} $f2b_status"
-        echo -e "${MAGENTA}-------------------------------------------${RESET}"
+        echo -e "${MAGENTA}---------------------------------------------------------${RESET}"
         echo "  1. 一键安装启动 (兼容 Debian 12/13 systemd 日志后端 + 自动白名单)"
         echo "  2. 修改 SSH 防爆破参数"
         echo "  3. 解封 IP 列表"
         echo "  4. 彻底卸载 Fail2Ban"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}===========================================${RESET}"
+        echo -e "${MAGENTA}=========================================================${RESET}"
         read -p "  选择: " act
         case "$act" in
             1)
@@ -1673,15 +1673,15 @@ manage_ssh() {
         clear
         local CURRENT_SSH_PORT
         CURRENT_SSH_PORT=$(get_current_ssh_port)
-        echo -e "${CYAN}=================== SSH 安全配置 ===================${RESET}"
+        echo -e "${CYAN}==================== SSH 安全配置 ====================${RESET}"
         echo -e " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
-        echo -e "${MAGENTA}----------------------------------------------------${RESET}"
+        echo -e "${MAGENTA}------------------------------------------------------${RESET}"
         echo "  1. 修改登录端口 (兼容 ssh.socket + 双端口护盾防锁死)"
         echo "  2. 自动生成 ED25519 密钥"
         echo "  3. 手动导入公钥"
         echo "  4. 彻底禁用密码登录 (带公钥防锁死校验)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}====================================================${RESET}"
+        echo -e "${MAGENTA}======================================================${RESET}"
         read -p "  选择: " act
         case "$act" in
             1)
@@ -1806,12 +1806,12 @@ manage_ssh() {
 menu_security() {
     while true; do
         clear
-        echo -e "${CYAN}============== [4] 综合安全防御 ==============${RESET}"
+        echo -e "${CYAN}===================== [4] 综合安全防御 =====================${RESET}"
         echo "  1. 独立管理 UFW 防火墙"
         echo "  2. 独立管理 Fail2Ban 策略"
         echo "  3. 管理 SSH 端口与密钥登录"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}==============================================${RESET}"
+        echo -e "${MAGENTA}============================================================${RESET}"
         read -p "请选择: " choice
         case "$choice" in
             1) manage_ufw ;;
