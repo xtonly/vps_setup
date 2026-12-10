@@ -1595,7 +1595,7 @@ manage_fail2ban() {
         echo -e "${CYAN}==================== Fail2Ban 防爆破 ====================${RESET}"
         echo -e " ${BLUE}状态:${RESET} $f2b_status"
         echo -e "${MAGENTA}---------------------------------------------------------${RESET}"
-        echo "  1. 一键安装启动 (兼容 Debian 12/13 systemd 日志后端 + 自动白名单)"
+        echo "  1. 一键安装启动 (兼容 Debian 12/13 日志 + 自动白名单)"
         echo "  2. 修改 SSH 防爆破参数"
         echo "  3. 解封 IP 列表"
         echo "  4. 彻底卸载 Fail2Ban"
