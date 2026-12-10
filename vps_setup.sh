@@ -2,7 +2,7 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合初始化与管理工具 (6.1 全栈联动稳定修复版)
+# VPS 综合初始化与管理工具 (6.2 终极复核稳定版)
 # 包含 BBR 状态实时探测、极致排版与 Docker 引擎全栈管理
 # 联动修复：UFW 启用时自动识别并放行已安装的 E-Shoes 节点端口 (TCP/UDP)
 # 联动修复：系统禁用/恢复 IPv6 时自动同步切换 E-Shoes 监听栈 ([::] <-> 0.0.0.0) 防 Panic
@@ -10,7 +10,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 # 系统修复：修复 Debian 12/13 无 auth.log 导致 Fail2Ban 启动崩溃 (启用 systemd 后端)
 # 系统修复：SSH 改端口深度兼容 Ubuntu 22.10/24.04 ssh.socket + 双端口护盾 + 实测监听防锁死
 # 系统修复：内核锁定基于包依赖精准识别 + GRUB 层级解析 + 重启核验后再清理旧内核
-# 系统增强：全局注入 APT/DPkg 120s 锁等待与无交互配置保留，规避新机后台更新占锁中断
+# 系统增强：全局注入 APT/DPkg 120s 锁等待与无交互配置保留，全命令兼容中文/英文 Locale
 # 系统增强：独立 Swap 综合管理面板，支持 UUID/PARTUUID 彻底清理、Btrfs 兼容与防叠加重建
 # 工具强化：Caddy(.tar.gz)/TCPing(-static)/LibreSpeed(-4/-6)/DDNS 全链路容灾与信号保护
 # ======================================================================
@@ -73,6 +73,7 @@ is_valid_ipv4() {
     [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS='.'
     local -a octets=($ip)
+    local o
     for o in "${octets[@]}"; do
         (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
     done
@@ -84,6 +85,18 @@ is_valid_ip() {
     is_valid_ipv4 "$ip" && return 0
     [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]] && return 0
     return 1
+}
+
+# 安全追加公钥到 authorized_keys (自动补齐缺失的末尾换行符防公钥粘连失效)
+append_authorized_key() {
+    local auth_file="$1"
+    local pubkey="$2"
+    mkdir -p "$(dirname "$auth_file")" && chmod 700 "$(dirname "$auth_file")"
+    touch "$auth_file" && chmod 600 "$auth_file"
+    if [[ -s "$auth_file" ]] && [[ "$(tail -c 1 "$auth_file" | wc -l)" -eq 0 ]]; then
+        echo "" >> "$auth_file"
+    fi
+    printf '%s\n' "$pubkey" >> "$auth_file"
 }
 
 # GitHub 最新版本号免 API 限流兜底获取
@@ -117,14 +130,14 @@ EOF
     fi
 }
 
-# 重启系统 SSH 守护进程 (含语法校验，完整兼容 sshd / ssh / ssh.socket)
+# 重启系统 SSH 守护进程 (含语法校验，完整兼容 sshd / ssh / Ubuntu 24.04 ssh.socket)
 restart_ssh_service() {
     sshd -t >/dev/null 2>&1 || return 1
     if is_ssh_socket_used; then
         systemctl daemon-reload >/dev/null 2>&1
+        # OpenSSH ssh.service 默认 KillMode=process，停止主守护进程不会断开现有 SSH 会话，但可彻底释放旧 socket fd
+        systemctl stop ssh.service >/dev/null 2>&1 || true
         systemctl restart ssh.socket >/dev/null 2>&1 || return 1
-        systemctl is-active --quiet ssh && systemctl restart ssh >/dev/null 2>&1 || true
-        systemctl is-active --quiet sshd && systemctl restart sshd >/dev/null 2>&1 || true
         return 0
     fi
     systemctl restart sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1
@@ -196,7 +209,7 @@ load_system_info() {
     CPU_CORES=$(nproc 2>/dev/null || echo "1")
     CPU_MODEL=$(awk -F: '/model name/ {name=$2} END {print name}' /proc/cpuinfo)
     if [[ -z "$CPU_MODEL" ]] && command -v lscpu >/dev/null 2>&1; then
-        CPU_MODEL=$(LANG=C lscpu 2>/dev/null | awk -F: '/Model name:/ {print $2; exit}')
+        CPU_MODEL=$(LC_ALL=C lscpu 2>/dev/null | awk -F: '/Model name:/ {print $2; exit}')
     fi
     CPU_MODEL=$(echo "$CPU_MODEL" | sed 's/^[ \t]*//' | sed -e 's/(R)//g' -e 's/(TM)//g' -e 's/ CPU//g' -e 's/ Processor//g' -e 's/ \+/ /g')
     [[ -z "$CPU_MODEL" ]] && CPU_MODEL="$(uname -m)"
@@ -313,12 +326,13 @@ EOF
 
         if [[ "$OS_ID" == "debian" && -n "$OS_CODENAME" ]]; then
             echo -e "${YELLOW}--> 检测到 Debian 系统，正在探测并配置 ${OS_CODENAME}-backports 软件源...${RESET}"
+            local REPO_COMPONENTS
             if [[ "$OS_VER" == "10" || "$OS_VER" == "11" ]]; then
                 REPO_COMPONENTS="main contrib non-free"
             else
                 REPO_COMPONENTS="main contrib non-free non-free-firmware"
             fi
-            BACKPORTS_FILE="/etc/apt/sources.list.d/${OS_CODENAME}-backports.list"
+            local BACKPORTS_FILE="/etc/apt/sources.list.d/${OS_CODENAME}-backports.list"
             echo "deb http://deb.debian.org/debian ${OS_CODENAME}-backports $REPO_COMPONENTS" > "$BACKPORTS_FILE"
             if ! apt-get -y update >/dev/null 2>&1; then
                 echo -e "${YELLOW}提示：当前版本 (${OS_CODENAME}) 暂无官方 backports 仓库，已自动跳过以保持 apt 纯净。${RESET}"
@@ -379,8 +393,9 @@ setup_hostname() {
 remove_single_swap_item() {
     local sw_path="$1"
     local sw_type="$2"
-    # 清理内核标记的已删除后缀 \040(deleted)
-    local clean_path="${sw_path%%\\040*}"
+    # 安全清理内核标记的已删除后缀 \040(deleted)
+    local clean_path
+    clean_path=$(printf '%s' "$sw_path" | sed 's/\\040(deleted)$//')
 
     # 内存安全预检：确保可用物理内存足够容纳已用 Swap，避免触发 OOM
     local avail_mem_kb used_swap_kb
@@ -410,14 +425,16 @@ remove_single_swap_item() {
         fi
     fi
 
-    # 备份并清理 /etc/fstab 中的自动挂载配置 (同时匹配路径、UUID、PARTUUID)
+    # 备份并清理 /etc/fstab 中的自动挂载配置 (同时匹配路径、by-uuid、UUID、PARTUUID)
     cp -a /etc/fstab /etc/fstab.bak 2>/dev/null || true
     awk -v target="$clean_path" -v treal="$dev_real" -v uuid="$dev_uuid" -v puuid="$dev_partuuid" '
         /^[[:space:]]*#/ || NF < 3 { print; next }
         ($3 == "swap" || $2 == "swap") {
-            if ($1 == target || $1 == treal) next
-            if (uuid != "" && ($1 == "UUID=" uuid || $1 == "UUID=\"" uuid "\"")) next
-            if (puuid != "" && ($1 == "PARTUUID=" puuid || $1 == "PARTUUID=\"" puuid "\"")) next
+            f1 = $1
+            gsub(/["\047]/, "", f1)
+            if (f1 == target || f1 == treal) next
+            if (uuid != "" && (f1 == "UUID=" uuid || f1 == "/dev/disk/by-uuid/" uuid)) next
+            if (puuid != "" && (f1 == "PARTUUID=" puuid || f1 == "/dev/disk/by-partuuid/" puuid)) next
         }
         { print }
     ' /etc/fstab > /etc/fstab.tmp && mv /etc/fstab.tmp /etc/fstab
@@ -535,7 +552,7 @@ manage_swap() {
                    swapon /swapfile; then
                     grep -qE "^/swapfile[[:space:]]" /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab
                     echo -e "\n${GREEN}Swap 已成功设置为 ${swap_size} MB！当前内存状态：${RESET}"
-                    free -h
+                    LC_ALL=C free -h
                 else
                     rm -f /swapfile
                     echo -e "${RED}Swap 创建或挂载失败！可能是虚拟化架构限制 (如 OpenVZ/LXC 容器不支持宿主机外挂 Swap)。${RESET}"
@@ -556,7 +573,7 @@ manage_swap() {
                             remove_single_swap_item "$s_name" "$s_type"
                         done
                         echo -e "\n${GREEN}全部清理完毕！当前内存状态：${RESET}"
-                        free -h
+                        LC_ALL=C free -h
                     fi
                 fi
                 echo "" && read -n 1 -s -r -p "按任意键返回..."
@@ -641,7 +658,6 @@ sync_shoes_ipv6_stack() {
             fi
         fi
         rm -f "${SHOES_CONF_FILE}.bak_ipv6"
-        # 若安装了 shoes-ip-sync，顺手触发一次订阅链接同步以增删 SS-V6 节点
         [[ -x /usr/local/bin/shoes-ip-sync ]] && /usr/local/bin/shoes-ip-sync --sync-ip >/dev/null 2>&1 || true
     fi
 }
@@ -737,7 +753,7 @@ purge_unused_kernels() {
     echo -e "${BLUE}当前受保护的运行中内核: $CURRENT_KERNEL${RESET}"
 
     local OLD_PACKAGES
-    OLD_PACKAGES=$(dpkg -l | awk '$1=="ii" {print $2}' \
+    OLD_PACKAGES=$(dpkg -l | awk '$1=="ii" {sub(/:.*/, "", $2); print $2}' \
         | grep -E '^linux-(image|headers|modules|modules-extra|tools|kbuild)-[0-9]' \
         | grep -vF "$CURRENT_KERNEL" \
         | grep -vF "${CURRENT_BASE}-common" \
@@ -758,14 +774,14 @@ purge_unused_kernels() {
     echo -e "${GREEN}系统内核保持清洁状态！${RESET}"
 }
 
-# 从元包依赖树中递归解析目标真实内核版本号 (避免 ls -1t 按构建时间误选 backports)
+# 从元包依赖树中递归解析目标真实内核版本号 (加 LC_ALL=C 兼容中文环境，避免 ls -1t 按构建时间误选)
 resolve_meta_kernel_version() {
     local meta_pkg="$1"
     local pinned_ver="$2"
     local real_pkg=""
 
     if [[ -n "$pinned_ver" ]]; then
-        real_pkg=$(apt-cache depends "${meta_pkg}=${pinned_ver}" 2>/dev/null | awk '/Depends:/ && /linux-image-[0-9]/ {print $2; exit}')
+        real_pkg=$(LC_ALL=C apt-cache depends "${meta_pkg}=${pinned_ver}" 2>/dev/null | awk '/Depends:/ && /linux-image-[0-9]/ {print $2; exit}')
     fi
     if [[ -z "$real_pkg" ]]; then
         real_pkg=$(dpkg-query -W -f='${Depends}\n' "$meta_pkg" 2>/dev/null | tr ',' '\n' | grep -oE 'linux-image-[0-9][^[:space:],|()]+' | head -n 1)
@@ -784,7 +800,7 @@ resolve_meta_kernel_version() {
     fi
 }
 
-# 精准锁定 GRUB 启动项 (支持单/双引号、层级 submenu 解析、排除 recovery mode、防 grub.d 覆盖)
+# 精准锁定 GRUB 启动项 (纯 POSIX mawk 兼容，支持单/双引号、层级 submenu 解析、排除 recovery mode、防 grub.d 覆盖)
 force_boot_target_kernel() {
     local target_k="$1"
     if [[ -z "$target_k" ]]; then
@@ -802,7 +818,6 @@ force_boot_target_kernel() {
     else
         echo 'GRUB_DEFAULT=saved' >> /etc/default/grub
     fi
-    # 防止云镜像在 /etc/default/grub.d/*.cfg 中强制覆盖 GRUB_DEFAULT=0
     if [ -d /etc/default/grub.d ]; then
         echo 'GRUB_DEFAULT=saved' > /etc/default/grub.d/99-vps-grub-default.cfg
     fi
@@ -815,7 +830,7 @@ force_boot_target_kernel() {
 
     local grub_target
     grub_target=$(awk -v k="$target_k" '
-        function extract_title(line,    s) {
+        function extract_title(line) {
             if (match(line, /\047[^\047]+\047/)) return substr(line, RSTART + 1, RLENGTH - 2)
             if (match(line, /"[^"]+"/)) return substr(line, RSTART + 1, RLENGTH - 2)
             return ""
@@ -889,7 +904,7 @@ manage_kernel() {
                 apt-get update -y
                 if [ "$OS_ID" == "debian" ]; then
                     local EXACT_STABLE_VER
-                    EXACT_STABLE_VER=$(apt-cache madison "${CLOUD_KERNEL_PKG}" | grep -v "backports" | head -n 1 | awk '{print $3}')
+                    EXACT_STABLE_VER=$(LC_ALL=C apt-cache madison "${CLOUD_KERNEL_PKG}" | grep -v "backports" | head -n 1 | awk '{print $3}')
                     if [[ -n "$EXACT_STABLE_VER" ]]; then
                         echo -e "${GREEN}成功抓取到纯净稳定版(含安全更新)包版本号: ${EXACT_STABLE_VER}${RESET}"
                         if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y --reinstall --allow-downgrades "${CLOUD_KERNEL_PKG}=${EXACT_STABLE_VER}"; then
@@ -1032,7 +1047,6 @@ run_eshoes() {
 
     if [[ -x "$target_sh" ]]; then
         "$target_sh"
-        # E-Shoes 退出返回主面板前，刷新一次公网状态
         PUBLIC_IPV4=$(fetch_v4)
         PUBLIC_IPV6=$(fetch_v6)
     else
@@ -1119,7 +1133,8 @@ WantedBy=multi-user.target
 EOF
     fi
     systemctl daemon-reload
-    systemctl enable --now caddy >/dev/null 2>&1 || systemctl restart caddy >/dev/null 2>&1
+    systemctl enable caddy >/dev/null 2>&1 || true
+    systemctl restart caddy >/dev/null 2>&1 || return 1
     return 0
 }
 
@@ -1233,7 +1248,7 @@ manage_caddy() {
                         fi
                     fi
 
-                    if [[ "$cloudsmith_ok" -eq 1 ]] && command -v ufw >/dev/null 2>&1 && LANG=C ufw status 2>/dev/null | grep -qi "active"; then
+                    if [[ "$cloudsmith_ok" -eq 1 ]] && command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
                         ufw allow 80/tcp >/dev/null 2>&1
                         ufw allow 443/tcp >/dev/null 2>&1
                         ufw allow 443/udp >/dev/null 2>&1
@@ -1420,56 +1435,67 @@ apply_ssh_anti_lockout() {
             chown root:root "$file" 2>/dev/null || true
         fi
     done
-    if command -v ufw >/dev/null 2>&1 && LANG=C ufw status 2>/dev/null | grep -qi "active"; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
         ufw reload >/dev/null 2>&1 || true
     fi
 }
 
-# 写入高优先级 OpenSSH 配置项 (免疫 Match 块陷阱、大小写与缺失行问题)
+# 写入高优先级 OpenSSH 配置项 (免疫 Match 块陷阱，避免 Port 等累加型指令在多文件重复定义)
 set_sshd_option() {
     local key="$1"
     local val="$2"
-    if grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+    if grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config 2>/dev/null; then
         mkdir -p /etc/ssh/sshd_config.d
         local dropin="/etc/ssh/sshd_config.d/00-vps-hardening.conf"
         touch "$dropin"
         sed -i -E "/^[[:space:]]*#?[[:space:]]*${key}[[:space:]]+/Id" "$dropin"
         echo "${key} ${val}" >> "$dropin"
+        # 移除其他子配置与主文件全局区(Match块之前)的同名冲突有效行，保证全局唯一生效
         for f in /etc/ssh/sshd_config.d/*.conf; do
             [[ -f "$f" && "$f" != "$dropin" ]] || continue
-            sed -i -E "s/^[[:space:]]*${key}[[:space:]]+.*/${key} ${val}/I" "$f" 2>/dev/null || true
+            sed -i -E "/^[[:space:]]*${key}[[:space:]]+/Id" "$f" 2>/dev/null || true
         done
-    fi
-
-    # 同步处理主文件全局区 (Match 块之前)，避免重复或落入 Match 块
-    awk -v k="$key" -v v="$val" '
-        BEGIN { in_match = 0; inserted = 0; lk = tolower(k) }
-        /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]+/ {
-            if (!in_match && !inserted) {
-                print k " " v
-                inserted = 1
+        awk -v k="$key" '
+            BEGIN { in_match = 0; lk = tolower(k) }
+            /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]+/ { in_match = 1; print; next }
+            !in_match {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                split(line, f, /[[:space:]]+/)
+                if (tolower(f[1]) == lk) next
             }
-            in_match = 1
-            print
-            next
-        }
-        !in_match {
-            line = $0
-            sub(/^[[:space:]]+/, "", line)
-            split(line, f, /[[:space:]]+/)
-            if (tolower(f[1]) == lk) {
-                if (!inserted) {
+            { print }
+        ' /etc/ssh/sshd_config > /etc/ssh/sshd_config.tmp && mv /etc/ssh/sshd_config.tmp /etc/ssh/sshd_config
+    else
+        awk -v k="$key" -v v="$val" '
+            BEGIN { in_match = 0; inserted = 0; lk = tolower(k) }
+            /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]+/ {
+                if (!in_match && !inserted) {
                     print k " " v
                     inserted = 1
                 }
+                in_match = 1
+                print
                 next
             }
-        }
-        { print }
-        END {
-            if (!in_match && !inserted) print k " " v
-        }
-    ' /etc/ssh/sshd_config > /etc/ssh/sshd_config.tmp && mv /etc/ssh/sshd_config.tmp /etc/ssh/sshd_config
+            !in_match {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                split(line, f, /[[:space:]]+/)
+                if (tolower(f[1]) == lk) {
+                    if (!inserted) {
+                        print k " " v
+                        inserted = 1
+                    }
+                    next
+                }
+            }
+            { print }
+            END {
+                if (!in_match && !inserted) print k " " v
+            }
+        ' /etc/ssh/sshd_config > /etc/ssh/sshd_config.tmp && mv /etc/ssh/sshd_config.tmp /etc/ssh/sshd_config
+    fi
 }
 
 # 精准更新 /etc/fail2ban/jail.local 中 [sshd] 段的参数，不误伤其他 jail
@@ -1499,7 +1525,7 @@ manage_ufw() {
     while true; do
         clear
         local ufw_status
-        if command -v ufw >/dev/null 2>&1 && LANG=C ufw status 2>/dev/null | grep -qi "active"; then
+        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
             ufw_status="${GREEN}运行中${RESET}"
         else
             ufw_status="${RED}未安装/未启用${RESET}"
@@ -1706,6 +1732,8 @@ manage_ssh() {
                             if [[ -d "${bak_dir}/sshd_config.d" ]]; then
                                 rm -rf /etc/ssh/sshd_config.d
                                 cp -a "${bak_dir}/sshd_config.d" /etc/ssh/sshd_config.d
+                            else
+                                rm -rf /etc/ssh/sshd_config.d
                             fi
                             if [[ -f "${bak_dir}/ssh_socket_override.conf" ]]; then
                                 mkdir -p /etc/systemd/system/ssh.socket.d
@@ -1728,11 +1756,11 @@ manage_ssh() {
                 echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             2)
                 local AUTH_FILE="/root/.ssh/authorized_keys"
-                mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch "$AUTH_FILE" && chmod 600 "$AUTH_FILE"
                 local KEY_PATH="/root/.ssh/vps_ed25519_key"
+                mkdir -p /root/.ssh && chmod 700 /root/.ssh
                 rm -f "${KEY_PATH}" "${KEY_PATH}.pub"
                 ssh-keygen -t ed25519 -f "${KEY_PATH}" -N "" -q
-                cat "${KEY_PATH}.pub" >> "$AUTH_FILE"
+                append_authorized_key "$AUTH_FILE" "$(cat "${KEY_PATH}.pub")"
                 set_sshd_option "PubkeyAuthentication" "yes"
                 restart_ssh_service
                 echo -e "\n${RED}请妥善保存以下私钥 (复制全部内容保存为本地文件)：${RESET}\n$(cat "${KEY_PATH}")\n"
@@ -1744,10 +1772,9 @@ manage_ssh() {
                 echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             3)
                 local AUTH_FILE="/root/.ssh/authorized_keys"
-                mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch "$AUTH_FILE" && chmod 600 "$AUTH_FILE"
                 read -p "粘贴公钥 (ssh-ed25519 / ssh-rsa / ecdsa-sha2-... 开头): " pk
                 if [[ "$pk" =~ ^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521))[[:space:]]+ ]]; then
-                    echo "$pk" >> "$AUTH_FILE"
+                    append_authorized_key "$AUTH_FILE" "$pk"
                     set_sshd_option "PubkeyAuthentication" "yes"
                     restart_ssh_service
                     echo -e "${GREEN}公钥导入成功并已启用公钥登录！${RESET}"
@@ -1937,7 +1964,7 @@ manage_tools() {
                     fi
 
                     local ufw_opened=0
-                    if command -v ufw >/dev/null 2>&1 && LANG=C ufw status 2>/dev/null | grep -qi "active"; then
+                    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
                         ufw allow "${iperf_port}/tcp" >/dev/null 2>&1
                         ufw allow "${iperf_port}/udp" >/dev/null 2>&1
                         ufw_opened=1
@@ -1987,12 +2014,17 @@ manage_tools() {
                 if [ "$dk_ch" == "1" ]; then
                     if ! command -v docker &> /dev/null; then curl -fsSL https://get.docker.com | bash -s docker; systemctl enable --now docker; fi
                     docker rm -f SpeedTest >/dev/null 2>&1 || true
-                    docker run -idt --restart unless-stopped --name SpeedTest -p 2333:80 langren1353/speedtest
-                    if command -v ufw >/dev/null 2>&1 && LANG=C ufw status 2>/dev/null | grep -qi "active"; then ufw allow 2333/tcp comment 'Docker-SpeedTest' >/dev/null 2>&1; fi
-                    echo -e "${GREEN}部署成功！面板: http://${PUBLIC_IPV4}:2333${RESET}"
+                    if docker run -idt --restart unless-stopped --name SpeedTest -p 2333:80 langren1353/speedtest; then
+                        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
+                            ufw allow 2333/tcp comment 'Docker-SpeedTest' >/dev/null 2>&1
+                        fi
+                        echo -e "${GREEN}部署成功！面板: http://${PUBLIC_IPV4}:2333${RESET}"
+                    else
+                        echo -e "${RED}SpeedTest 容器启动失败，请检查 Docker 状态或 2333 端口占用！${RESET}"
+                    fi
                 elif [ "$dk_ch" == "2" ]; then
                     docker rm -f SpeedTest >/dev/null 2>&1 || true
-                    if command -v ufw >/dev/null 2>&1 && LANG=C ufw status 2>/dev/null | grep -qi "active"; then ufw delete allow 2333/tcp >/dev/null 2>&1 || true; fi
+                    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then ufw delete allow 2333/tcp >/dev/null 2>&1 || true; fi
                     echo -e "${GREEN}SpeedTest 容器已卸载。${RESET}"
                 fi
                 echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
@@ -2034,6 +2066,7 @@ manage_tools() {
                     echo -e "${YELLOW}--> 正在进行网络预热与本地路由锁定...${RESET}"
 
                     local dns_temp_fixed=0
+                    local sp_interrupted=0
                     if grep -q "127.0.0.53" /etc/resolv.conf 2>/dev/null || ! grep -q "^nameserver" /etc/resolv.conf 2>/dev/null; then
                         command -v chattr >/dev/null 2>&1 && chattr -i /etc/resolv.conf 2>/dev/null || true
                         cp -a /etc/resolv.conf /root/.vps_speedtest/resolv.conf.bak 2>/dev/null || true
@@ -2052,7 +2085,7 @@ manage_tools() {
                             dns_temp_fixed=0
                         fi
                     }
-                    trap 'restore_speedtest_dns' INT TERM
+                    trap 'sp_interrupted=1; restore_speedtest_dns' INT TERM
 
                     local ookla_bind=()
                     local ls_flag="-4"
@@ -2082,7 +2115,12 @@ manage_tools() {
                     fi
 
                     echo -e "${YELLOW}--> 正在运行官方测速...${RESET}"
-                    if [[ ! -x /root/.vps_speedtest/speedtest ]] || ! /root/.vps_speedtest/speedtest --accept-license --accept-gdpr "${ookla_bind[@]}" 2>/root/.vps_speedtest/err.log; then
+                    local official_ok=0
+                    if [[ -x /root/.vps_speedtest/speedtest ]] && /root/.vps_speedtest/speedtest --accept-license --accept-gdpr "${ookla_bind[@]}" 2>/root/.vps_speedtest/err.log; then
+                        official_ok=1
+                    fi
+
+                    if [[ "$official_ok" -eq 0 && "$sp_interrupted" -eq 0 ]]; then
                         echo -e "${YELLOW}--> [智能破盾] 当前 IP 被 Speedtest 主站 WAF 拦截 (403) 或不可用，正在启动【越障直连本地节点引擎】...${RESET}"
 
                         if ! command -v python3 &>/dev/null; then
@@ -2225,7 +2263,11 @@ def run():
 if __name__ == "__main__":
     run()
 EOF
-                        if [[ "$sp_ch" == "2" ]] || ! python3 /root/.vps_speedtest/direct_ookla.py; then
+                        local direct_ok=0
+                        if [[ "$sp_ch" != "2" ]] && python3 /root/.vps_speedtest/direct_ookla.py; then
+                            direct_ok=1
+                        fi
+                        if [[ "$direct_ok" -eq 0 && "$sp_interrupted" -eq 0 ]]; then
                             echo -e "\n${YELLOW}--> [终极容灾] 正在切换至【LibreSpeed 全球测速引擎】...${RESET}"
                             local ls_arch="amd64"
                             [[ "$sys_arch" == "aarch64" || "$sys_arch" == "arm64" ]] && ls_arch="arm64"
@@ -2332,17 +2374,17 @@ fi
 
 # 4. 获取根域名 Zone ID
 ZONE_RESP=$(curl -s4 -m 10 -X GET "https://api.cloudflare.com/client/v4/zones?name=${CFZONE_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
-ZONE_ID=$(echo "$ZONE_RESP" | jq -r '.result[0].id // empty')
+ZONE_ID=$(echo "$ZONE_RESP" | jq -r '.result[0].id // empty' 2>/dev/null)
 
 if [[ -z "$ZONE_ID" ]]; then
     echo -e "\033[1;31m[错误] 获取 Zone ID 失败！请检查根域名 (${CFZONE_NAME}) 或 API Token 权限是否正确。\033[0m"
-    echo "Cloudflare 响应: $(echo "$ZONE_RESP" | jq -c '.errors')"
+    echo "Cloudflare 响应: $(echo "$ZONE_RESP" | jq -c '.errors // .' 2>/dev/null || echo "$ZONE_RESP")"
     exit 1
 fi
 
 # 5. 查询子域名 Record ID (若不存在则自动创建 A 记录，存在则直接更新)
 REC_RESP=$(curl -s4 -m 10 -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?type=A&name=${CFRECORD_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
-RECORD_ID=$(echo "$REC_RESP" | jq -r '.result[0].id // empty')
+RECORD_ID=$(echo "$REC_RESP" | jq -r '.result[0].id // empty' 2>/dev/null)
 
 PAYLOAD="{\"type\":\"A\",\"name\":\"${CFRECORD_NAME}\",\"content\":\"${WAN_IP}\",\"ttl\":${CFTTL},\"proxied\":${PROXIED}}"
 
@@ -2354,12 +2396,12 @@ else
     UPDATE_RESP=$(curl -s4 -m 10 -X PUT "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
 fi
 
-if [[ "$(echo "$UPDATE_RESP" | jq -r '.success')" == "true" ]]; then
+if [[ "$(echo "$UPDATE_RESP" | jq -r '.success // false' 2>/dev/null)" == "true" ]]; then
     echo "$WAN_IP" > "$IP_FILE"
     echo -e "\033[1;32m[成功] DDNS 已同步：${CFRECORD_NAME} -> ${WAN_IP}\033[0m"
 else
     echo -e "\033[1;31m[失败] Cloudflare 拒绝更新，错误详情：\033[0m"
-    echo "$UPDATE_RESP" | jq -c '.errors'
+    echo "$UPDATE_RESP" | jq -c '.errors // .' 2>/dev/null || echo "$UPDATE_RESP"
     exit 1
 fi
 EOF
@@ -2477,7 +2519,7 @@ EOF
                         local tmp_tcp="/tmp/tcping_dl"
                         rm -rf "$tmp_tcp" && mkdir -p "$tmp_tcp"
 
-                        # 优先使用官方 latest 直链 (零 API 限流风险)，再叠加版本号与 API 兜底
+                        # 优先使用官方 latest 直链 (零 API 限流风险)，再叠加版本号兜底
                         local url_list=(
                             "https://github.com/pouriyajamshidi/tcping/releases/latest/download/tcping-linux-${tcp_arch}-static.tar.gz"
                             "https://github.com/pouriyajamshidi/tcping/releases/latest/download/tcping-linux-${tcp_arch}-dynamic.tar.gz"
@@ -2706,10 +2748,10 @@ menu_docker_containers() {
         read -p "请选择操作 [0-7]: " c_choice
 
         case "$c_choice" in
-            1) docker ps -a --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"; read -p "输入要启动的容器ID(多选空格分隔): " cids; [[ -n "$cids" ]] && docker start $cids && echo -e "${GREEN}启动成功！${RESET}"; read -n 1 -s -r -p "按任意键返回..." ;;
-            2) read -p "输入要停止的容器ID(多选空格分隔): " cids; [[ -n "$cids" ]] && docker stop $cids && echo -e "${GREEN}已停止！${RESET}"; read -n 1 -s -r -p "按任意键返回..." ;;
-            3) read -p "输入要重启的容器ID(多选空格分隔): " cids; [[ -n "$cids" ]] && docker restart $cids && echo -e "${GREEN}已重启！${RESET}"; read -n 1 -s -r -p "按任意键返回..." ;;
-            4) docker ps -a --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"; read -p "输入要删除的容器ID(多选空格分隔): " cids; [[ -n "$cids" ]] && docker rm -f $cids && echo -e "${GREEN}已删除！${RESET}"; read -n 1 -s -r -p "按任意键返回..." ;;
+            1) docker ps -a --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"; read -p "输入要启动的容器ID(多选空格分隔): " cids; if [[ -n "$cids" ]]; then set -f; docker start $cids && echo -e "${GREEN}启动成功！${RESET}"; set +f; fi; read -n 1 -s -r -p "按任意键返回..." ;;
+            2) read -p "输入要停止的容器ID(多选空格分隔): " cids; if [[ -n "$cids" ]]; then set -f; docker stop $cids && echo -e "${GREEN}已停止！${RESET}"; set +f; fi; read -n 1 -s -r -p "按任意键返回..." ;;
+            3) read -p "输入要重启的容器ID(多选空格分隔): " cids; if [[ -n "$cids" ]]; then set -f; docker restart $cids && echo -e "${GREEN}已重启！${RESET}"; set +f; fi; read -n 1 -s -r -p "按任意键返回..." ;;
+            4) docker ps -a --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"; read -p "输入要删除的容器ID(多选空格分隔): " cids; if [[ -n "$cids" ]]; then set -f; docker rm -f $cids && echo -e "${GREEN}已删除！${RESET}"; set +f; fi; read -n 1 -s -r -p "按任意键返回..." ;;
             5) read -p "输入容器名称或ID: " cname; [[ -n "$cname" ]] && { docker exec -it "$cname" /bin/bash || docker exec -it "$cname" /bin/sh; }; ;;
             6) docker ps -a --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"; read -p "输入容器名称或ID: " cname; [[ -n "$cname" ]] && docker logs --tail 200 "$cname"; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             7)
@@ -2736,18 +2778,22 @@ menu_docker_containers() {
                             echo -e "${YELLOW}--> 提取原始启动参数并无损重建容器...${RESET}"
                             ORIG_CMD=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock assaflavie/runlike "$CID" 2>/dev/null)
                             if [[ "$ORIG_CMD" == "docker run "* ]]; then
+                                docker rm -f "${CNAME}_bak_tmp" >/dev/null 2>&1 || true
                                 docker stop "$CID" >/dev/null 2>&1 || true
-                                docker rename "$CNAME" "${CNAME}_bak_tmp" >/dev/null 2>&1
-                                if eval "$ORIG_CMD"; then
-                                    docker rm -f "${CNAME}_bak_tmp" >/dev/null 2>&1 || true
-                                    docker rmi "$OLD_IMAGE_ID" >/dev/null 2>&1 || true
-                                    echo -e "${GREEN}✅ 容器 $CNAME 平滑更新并重启成功！${RESET}"
+                                if docker rename "$CNAME" "${CNAME}_bak_tmp" >/dev/null 2>&1; then
+                                    if eval "$ORIG_CMD"; then
+                                        docker rm -f "${CNAME}_bak_tmp" >/dev/null 2>&1 || true
+                                        docker rmi "$OLD_IMAGE_ID" >/dev/null 2>&1 || true
+                                        echo -e "${GREEN}✅ 容器 $CNAME 平滑更新并重启成功！${RESET}"
+                                    else
+                                        echo -e "${RED}新容器启动失败，正在清理失败实例并自动恢复原容器...${RESET}"
+                                        docker rm -f "$CNAME" >/dev/null 2>&1 || true
+                                        docker rename "${CNAME}_bak_tmp" "$CNAME" >/dev/null 2>&1 || true
+                                        docker start "$CNAME" >/dev/null 2>&1 || true
+                                    fi
                                 else
-                                    echo -e "${RED}新容器启动失败，正在清理失败实例并自动恢复原容器...${RESET}"
-                                    # 必须先删除可能已创建但启动失败的同名新容器，否则 rename 回滚必冲突！
-                                    docker rm -f "$CNAME" >/dev/null 2>&1 || true
-                                    docker rename "${CNAME}_bak_tmp" "$CNAME" >/dev/null 2>&1 || true
-                                    docker start "$CNAME" >/dev/null 2>&1 || true
+                                    echo -e "${RED}重命名原容器失败，已重新启动原容器！${RESET}"
+                                    docker start "$CID" >/dev/null 2>&1 || true
                                 fi
                             else
                                 echo -e "${RED}提取容器启动参数失败，已保留原容器运行。${RESET}"
@@ -2782,7 +2828,7 @@ menu_docker_images() {
         read -p "请选择操作 [0-2]: " i_choice
 
         case "$i_choice" in
-            1) read -p "请输入要删除的镜像ID(多选空格分隔): " iids; [[ -n "$iids" ]] && docker rmi -f $iids && echo -e "${GREEN}已删除！${RESET}"; read -n 1 -s -r -p "按任意键返回..." ;;
+            1) read -p "请输入要删除的镜像ID(多选空格分隔): " iids; if [[ -n "$iids" ]]; then set -f; docker rmi -f $iids && echo -e "${GREEN}已删除！${RESET}"; set +f; fi; read -n 1 -s -r -p "按任意键返回..." ;;
             2)
                 echo -e "${RED}警告：这将删除所有停用的容器、未被使用的网络、无用的镜像以及构建缓存！${RESET}"
                 read -p "确认执行? (y/n): " cf
@@ -3040,9 +3086,9 @@ menu_docker_main() {
 # ==========================================
 main_menu() {
     while true; do
-        RAM_TOTAL=$(free -m | awk '/Mem:/ {printf "%.1f GB", $2/1024}')
-        RAM_USED=$(free -m | awk '/Mem:/ {printf "%.1f GB", $3/1024}')
-        SWAP_TOTAL=$(free -m | awk '/Swap:/ {printf "%.1f GB", $2/1024}')
+        RAM_TOTAL=$(LC_ALL=C free -m | awk '/Mem:/ {printf "%.1f GB", $2/1024}')
+        RAM_USED=$(LC_ALL=C free -m | awk '/Mem:/ {printf "%.1f GB", $3/1024}')
+        SWAP_TOTAL=$(LC_ALL=C free -m | awk '/Swap:/ {printf "%.1f GB", $2/1024}')
         RAM_INFO="${RAM_USED} / ${RAM_TOTAL} (Swap: ${SWAP_TOTAL})"
 
         DISK_TOTAL=$(df -Ph / | awk 'NR==2 {print $2}')
@@ -3052,7 +3098,7 @@ main_menu() {
 
         clear
         echo -e "${MAGENTA}=========================================================${RESET}"
-        echo -e "${CYAN}             VPS 综合环境配置管理工具 6.1                     ${RESET}"
+        echo -e "${CYAN}             VPS 综合环境配置管理工具 6.2                     ${RESET}"
         echo -e "${MAGENTA}=========================================================${RESET}"
         echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME}${RESET}"
         echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
