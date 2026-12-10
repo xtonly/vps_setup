@@ -1673,15 +1673,15 @@ manage_ssh() {
         clear
         local CURRENT_SSH_PORT
         CURRENT_SSH_PORT=$(get_current_ssh_port)
-        echo -e "${CYAN}============= SSH 安全配置 =============${RESET}"
+        echo -e "${CYAN}=================== SSH 安全配置 ===================${RESET}"
         echo -e " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
-        echo -e "${MAGENTA}----------------------------------------${RESET}"
+        echo -e "${MAGENTA}----------------------------------------------------${RESET}"
         echo "  1. 修改登录端口 (兼容 ssh.socket + 双端口护盾防锁死)"
         echo "  2. 自动生成 ED25519 密钥"
         echo "  3. 手动导入公钥"
         echo "  4. 彻底禁用密码登录 (带公钥防锁死校验)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}========================================${RESET}"
+        echo -e "${MAGENTA}====================================================${RESET}"
         read -p "  选择: " act
         case "$act" in
             1)
