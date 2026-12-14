@@ -104,17 +104,18 @@ pause_return() {
 confirm_action() {
     local prompt="${1:-确认执行此操作吗？}"
     local ans=""
-    read -r -p "${prompt} [y/N]: " ans
+    IFS= read -n 1 -r -p "${prompt} [按 Y 确认，其他任意键返回]: " ans
+    [[ -n "$ans" ]] && echo ""
     [[ "$ans" =~ ^[Yy]$ ]]
 }
 
 confirm_danger() {
     local warning="${1:-高危操作！}"
-    local token="${2:-YES}"
     local ans=""
     echo -e "${RED}${warning}${RESET}"
-    read -r -p "请输入 ${token} 以确认执行 (其他输入取消): " ans
-    [[ "$ans" == "$token" ]]
+    IFS= read -n 1 -r -p "请按 Y 确认执行，按其他任意键返回: " ans
+    [[ -n "$ans" ]] && echo ""
+    [[ "$ans" =~ ^[Yy]$ ]]
 }
 
 is_valid_port() {
@@ -611,18 +612,36 @@ manage_swap() {
 
                 if [[ "$create_ok" -eq 1 ]]; then
                     if [[ "$swap_target" == "/swapfile.new" ]]; then
+                        local unmount_ok=1
                         for line in "${swap_lines[@]+"${swap_lines[@]}"}"; do
                             read -r s_name s_type _ _ <<< "$line"
                             if [[ "$s_type" == "file" ]]; then
-                                remove_single_swap_item "$s_name" "$s_type" || true
+                                if ! remove_single_swap_item "$s_name" "$s_type"; then
+                                    unmount_ok=0
+                                    break
+                                fi
                             fi
                         done
-                        swapoff /swapfile.new 2>/dev/null || true
-                        mv -f /swapfile.new /swapfile
-                        swapon /swapfile
+                        if [[ "$unmount_ok" -eq 1 ]]; then
+                            if swapoff /swapfile.new 2>/dev/null; then
+                                mv -f /swapfile.new /swapfile
+                                swapon /swapfile
+                            else
+                                echo -e "${YELLOW}提示：/swapfile.new 卸载失败，将继续保持当前路径活跃挂载。${RESET}"
+                                grep -qE "^/swapfile\.new[[:space:]]" /etc/fstab || {
+                                    [[ -s /etc/fstab && "$(tail -c 1 /etc/fstab | wc -l)" -eq 0 ]] && echo "" >> /etc/fstab
+                                    echo "/swapfile.new none swap sw 0 0" >> /etc/fstab
+                                }
+                            fi
+                        else
+                            echo -e "${RED}警告：旧 Swap 卸载失败，为避免覆盖正在使用的文件，已保留 /swapfile.new 挂载状态！${RESET}"
+                        fi
                     fi
                     trap - INT TERM HUP EXIT
-                    grep -qE "^/swapfile[[:space:]]" /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab
+                    if [[ -f /swapfile ]] && ! grep -qE "^/swapfile[[:space:]]" /etc/fstab; then
+                        [[ -s /etc/fstab && "$(tail -c 1 /etc/fstab | wc -l)" -eq 0 ]] && echo "" >> /etc/fstab
+                        echo "/swapfile none swap sw 0 0" >> /etc/fstab
+                    fi
                     audit_log "SWAP_CREATE" "size_mb=${swap_size}"
                     echo -e "\n${GREEN}Swap 已成功设置为 ${swap_size} MB！当前内存状态：${RESET}"
                     LC_ALL=C free -h
@@ -642,15 +661,14 @@ manage_swap() {
                     rm -f /swapfile /swap.img
                     echo -e "${YELLOW}当前没有运行中的 Swap，已精确清理 /etc/fstab 残留挂载项。${RESET}"
                 else
-                    if confirm_danger "即将卸载并删除全部 ${#swap_lines[@]} 个 Swap！" "YES"; then
-                        local line s_name s_type _ _
-                        for line in "${swap_lines[@]}"; do
-                            read -r s_name s_type _ _ <<< "$line"
-                            remove_single_swap_item "$s_name" "$s_type"
-                        done
-                        echo -e "\n${GREEN}全部清理完毕！当前内存状态：${RESET}"
-                        LC_ALL=C free -h
-                    fi
+                    confirm_danger "即将卸载并删除全部 ${#swap_lines[@]} 个 Swap！" || continue
+                    local line s_name s_type _ _
+                    for line in "${swap_lines[@]}"; do
+                        read -r s_name s_type _ _ <<< "$line"
+                        remove_single_swap_item "$s_name" "$s_type"
+                    done
+                    echo -e "\n${GREEN}全部清理完毕！当前内存状态：${RESET}"
+                    LC_ALL=C free -h
                 fi
                 pause_return
                 ;;
@@ -668,7 +686,8 @@ manage_swap() {
                     local target_line="${swap_lines[$((del_idx-1))]}"
                     local t_name t_type _ _
                     read -r t_name t_type _ _ <<< "$target_line"
-                    confirm_action "确认卸载并删除 Swap: ${t_name}？" && remove_single_swap_item "$t_name" "$t_type"
+                    confirm_action "确认卸载并删除 Swap: ${t_name}？" || continue
+                    remove_single_swap_item "$t_name" "$t_type"
                 else
                     echo -e "${RED}序号输入无效！${RESET}"
                 fi
@@ -795,7 +814,7 @@ EOF
                 echo -e "${GREEN}已通过 sysctl 温和禁用 IPv6 (保留 loopback IPv6 兼容本地服务)。${RESET}"
                 pause_return ;;
             2)
-                confirm_danger "彻底禁用内核级 IPv6 (包含 lo) 可能导致部分监听 [::1] 的本地服务异常！" "YES" || continue
+                confirm_danger "彻底禁用内核级 IPv6 (包含 lo) 可能导致部分监听 [::1] 的本地服务异常！" || continue
                 cat > /etc/sysctl.d/99-disable-ipv6.conf <<EOF
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
@@ -857,11 +876,10 @@ menu_baseline_init() {
                 echo -e "${YELLOW}--> 以下是待更新软件包预览 (-s 模拟)：${RESET}"
                 apt-get -s upgrade | grep -E '^(Inst|Conf)' || echo "当前无可用更新。"
                 echo ""
-                if confirm_action "确认对以上软件包执行实际升级吗？"; then
-                    apt-get "${APT_OPTS[@]}" -y upgrade
-                    audit_log "BASELINE_UPGRADE" "executed"
-                    echo -e "${GREEN}系统更新完成。${RESET}"
-                fi
+                confirm_action "确认对以上软件包执行实际升级吗？" || continue
+                apt-get "${APT_OPTS[@]}" -y upgrade
+                audit_log "BASELINE_UPGRADE" "executed"
+                echo -e "${GREEN}系统更新完成。${RESET}"
                 pause_return ;;
             3)
                 if [[ -f /etc/gai.conf ]]; then
@@ -1052,8 +1070,15 @@ force_boot_target_kernel() {
         return 1
     fi
 
-    local boot_fs
+    local boot_fs boot_src boot_type
     boot_fs=$(df -PT /boot 2>/dev/null | awk 'NR==2 {print $2}' || echo "")
+    boot_src=$(df -PT /boot 2>/dev/null | awk 'NR==2 {print $1}' || echo "")
+    if [[ -n "$boot_src" ]] && command -v lsblk >/dev/null 2>&1; then
+        boot_type=$(lsblk -no TYPE "$boot_src" 2>/dev/null | head -n 1 || echo "")
+        if [[ "$boot_type" == "lvm" || "$boot_type" == raid* ]]; then
+            echo -e "${YELLOW}警告：/boot 位于 ${boot_type} 设备，部分 GRUB 环境可能无法写入 grubenv，GRUB_DEFAULT=saved 可能不生效。${RESET}"
+        fi
+    fi
     if [[ "$boot_fs" == "btrfs" || "$boot_fs" == "zfs" ]]; then
         echo -e "${YELLOW}警告：/boot 位于 ${boot_fs} 文件系统，GRUB 可能无法写入 grubenv，GRUB_DEFAULT=saved 可能不生效。${RESET}"
     fi
@@ -1077,18 +1102,37 @@ force_boot_target_kernel() {
             if (match(line, /"[^"]+"/)) return substr(line, RSTART + 1, RLENGTH - 2)
             return ""
         }
+        function extract_id(line,    rest) {
+            if (match(line, /\$menuentry_id_option[[:space:]]+\047[^\047]+\047/)) {
+                rest = substr(line, RSTART, RLENGTH)
+                sub(/^.*\047/, "", rest)
+                sub(/\047$/, "", rest)
+                return rest
+            }
+            if (match(line, /\$menuentry_id_option[[:space:]]+"[^"]+"/)) {
+                rest = substr(line, RSTART, RLENGTH)
+                sub(/^.*"/, "", rest)
+                sub(/"$/, "", rest)
+                return rest
+            }
+            return ""
+        }
         {
             if ($0 ~ /^[[:space:]]*submenu[[:space:]]+/) {
                 sub_title = extract_title($0)
+                sub_id = extract_id($0)
                 sub_depth = depth
                 in_sub = 1
             } else if ($0 ~ /^[[:space:]]*menuentry[[:space:]]+/) {
                 title = extract_title($0)
+                eid = extract_id($0)
                 pos = index(title, k)
                 if (pos > 0 && tolower(title) !~ /recovery/) {
                     next_ch = substr(title, pos + length(k), 1)
                     if (next_ch == "" || next_ch ~ /[[:space:]]/) {
-                        if (in_sub && sub_title != "") print sub_title ">" title
+                        if (in_sub && sub_id != "" && eid != "") print sub_id ">" eid
+                        else if (!in_sub && eid != "") print eid
+                        else if (in_sub && sub_title != "") print sub_title ">" title
                         else print title
                         exit
                     }
@@ -1098,6 +1142,7 @@ force_boot_target_kernel() {
             if (in_sub && depth <= sub_depth) {
                 in_sub = 0
                 sub_title = ""
+                sub_id = ""
             }
         }
     ' /boot/grub/grub.cfg 2>/dev/null)
@@ -1226,11 +1271,10 @@ manage_kernel() {
         echo "${target_kernel_ver}" > "$TARGET_KERNEL_STATE"
         audit_log "KERNEL_INSTALL" "target=${target_kernel_ver:-auto}"
         echo -e "\n${GREEN}内核安装完成！旧内核已保留用于故障回滚，重启后请观察业务稳定性再决定是否清理。${RESET}"
-        if confirm_danger "是否立即重启服务器以应用新内核？" "REBOOT"; then
+        if confirm_danger "是否立即重启服务器以应用新内核？"; then
             audit_log "SYSTEM_REBOOT" "reason=kernel_upgrade"
             reboot
         fi
-        pause_return
     done
 }
 
@@ -1528,7 +1572,11 @@ manage_caddy() {
         case "$caddy_choice" in
             1)
                 if ! check_caddy_installed; then
-                    apt-get update -y && apt-get "${APT_OPTS[@]}" install -y debian-keyring debian-archive-keyring apt-transport-https curl jq gnupg
+                    if ! apt-get update -y || ! apt-get "${APT_OPTS[@]}" install -y debian-keyring debian-archive-keyring apt-transport-https curl jq gnupg; then
+                        echo -e "${RED}前置依赖安装失败，已中止 Caddy 安装！${RESET}"
+                        pause_return
+                        continue
+                    fi
                     local cloudsmith_ok=0
                     if curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null && \
                        [[ -s /usr/share/keyrings/caddy-stable-archive-keyring.gpg ]] && \
@@ -1644,7 +1692,7 @@ EOF
                     pause_return
                     continue
                 fi
-                if [[ -f "/etc/apt/sources.list.d/caddy-stable.list" ]] && dpkg -l caddy >/dev/null 2>&1; then
+                if [[ -f "/etc/apt/sources.list.d/caddy-stable.list" ]] && dpkg-query -W -f='${Status}' caddy 2>/dev/null | grep -q "install ok installed"; then
                     apt-get update -y && apt-get "${APT_OPTS[@]}" install --only-upgrade -y caddy
                     systemctl restart caddy
                     echo -e "${GREEN}Caddy 官方源更新完成！${RESET}"
@@ -1654,7 +1702,7 @@ EOF
                 audit_log "CADDY_UPGRADE" "ok"
                 pause_return ;;
             7)
-                confirm_danger "即将卸载 Caddy 并停止所有反向代理服务！" "YES" || continue
+                confirm_danger "即将卸载 Caddy 并停止所有反向代理服务！" || continue
                 systemctl stop caddy >/dev/null 2>&1 || true
                 systemctl disable caddy >/dev/null 2>&1 || true
                 apt-get remove --purge -y caddy >/dev/null 2>&1 || true
@@ -1904,7 +1952,7 @@ manage_ufw() {
                 fi
                 pause_return ;;
             5)
-                confirm_danger "即将关闭并彻底卸载 UFW 防火墙，所有入站限制将失效！" "YES" || continue
+                confirm_danger "即将关闭并彻底卸载 UFW 防火墙，所有入站限制将失效！" || continue
                 ufw --force disable
                 apt-get purge -y ufw
                 audit_log "UFW_UNINSTALL" "ok"
@@ -1943,9 +1991,9 @@ manage_fail2ban() {
 
                 local USER_IP="" ignore_list="127.0.0.1/8 ::1"
                 if [[ -n "${SSH_CLIENT:-}" ]]; then
-                    USER_IP=$(echo "$SSH_CLIENT" | awk '{print $1}')
+                    USER_IP=$(echo "${SSH_CLIENT:-}" | awk '{print $1}')
                 elif [[ -n "${SSH_CONNECTION:-}" ]]; then
-                    USER_IP=$(echo "$SSH_CONNECTION" | awk '{print $1}')
+                    USER_IP=$(echo "${SSH_CONNECTION:-}" | awk '{print $1}')
                 else
                     USER_IP=$(who -m 2>/dev/null | sed -n 's/.*(\([^)]*\)).*/\1/p' | head -n 1 || true)
                 fi
@@ -2006,7 +2054,7 @@ EOF
                 fi
                 pause_return ;;
             4)
-                confirm_danger "即将卸载 Fail2Ban 并删除托管配置！" "YES" || continue
+                confirm_danger "即将卸载 Fail2Ban 并删除托管配置！" || continue
                 systemctl stop fail2ban >/dev/null 2>&1 || true
                 apt-get purge -y fail2ban
                 rm -f "$F2B_DROPIN"
@@ -2024,7 +2072,8 @@ select_ssh_target_user() {
         default_user="${SUDO_USER}"
     fi
     local target_u=""
-    read -r -p "请输入要配置密钥的用户名 [默认 ${default_user}]: " target_u
+    printf '%s' "请输入要配置密钥的用户名 [默认 ${default_user}]: " >&2
+    read -r target_u
     target_u="${target_u:-$default_user}"
     if ! id "$target_u" >/dev/null 2>&1; then
         echo ""
@@ -2097,7 +2146,8 @@ manage_ssh() {
                             if [[ "$new_port" != "$CURRENT_SSH_PORT" ]] && command -v ufw >/dev/null 2>&1; then
                                 if confirm_action "新终端已确认可用新端口 ${new_port} 登录，是否立即关闭旧端口 ${CURRENT_SSH_PORT} 的防火墙放行？"; then
                                     ufw delete allow "${CURRENT_SSH_PORT}/tcp" >/dev/null 2>&1 || true
-                                    echo -e "${GREEN}已关闭旧端口 ${CURRENT_SSH_PORT} 放行。${RESET}"
+                                    echo -e "${GREEN}已关闭旧端口 ${CURRENT_SSH_PORT} 的通用放行规则。${RESET}"
+                                    echo -e "${YELLOW}提示：若旧端口曾配置过「限制来源网段」规则，请运行 ufw status numbered 核对并同步清理/重设网段限制。${RESET}"
                                 else
                                     echo -e "${CYAN}已保留旧端口 ${CURRENT_SSH_PORT} 放行规则，稍后可手动在 UFW 菜单删除。${RESET}"
                                 fi
@@ -2133,7 +2183,9 @@ manage_ssh() {
                 ssh-keygen -t ed25519 -f "${KEY_PATH}" -N "" -q
                 append_authorized_key "$AUTH_FILE" "$(cat "${KEY_PATH}.pub")" "$target_u"
                 set_sshd_option "PubkeyAuthentication" "yes"
-                restart_ssh_service
+                if ! restart_ssh_service; then
+                    echo -e "${RED}SSH 服务重启失败，请运行 sshd -t 检查配置！${RESET}"
+                fi
                 audit_log "SSH_KEYGEN" "user=${target_u}"
                 echo -e "\n${RED}请立即保存以下私钥 (建议仅本地生成密钥对并通过选项 3 导入公钥)：${RESET}\n$(cat "${KEY_PATH}")\n"
                 if confirm_action "已保存私钥，是否立即删除服务器上的私钥文件？"; then
@@ -2154,9 +2206,12 @@ manage_ssh() {
                     rm -f "$tmp_pk"
                     append_authorized_key "$AUTH_FILE" "$pk" "$target_u"
                     set_sshd_option "PubkeyAuthentication" "yes"
-                    restart_ssh_service
-                    audit_log "SSH_KEY_IMPORT" "user=${target_u}"
-                    echo -e "${GREEN}公钥验证通过并已为用户 ${target_u} 启用！${RESET}"
+                    if restart_ssh_service; then
+                        audit_log "SSH_KEY_IMPORT" "user=${target_u}"
+                        echo -e "${GREEN}公钥验证通过并已为用户 ${target_u} 启用！${RESET}"
+                    else
+                        echo -e "${RED}公钥已写入，但 SSH 服务重启失败，请运行 sshd -t 排查！${RESET}"
+                    fi
                 else
                     rm -f "$tmp_pk"
                     echo -e "${RED}公钥格式无效 (ssh-keygen -lf 校验失败)！${RESET}"
@@ -2167,11 +2222,21 @@ manage_ssh() {
                 target_u=$(select_ssh_target_user) || { echo -e "${RED}用户不存在！${RESET}"; pause_return; continue; }
                 home_d=$(get_user_home_dir "$target_u")
                 local AUTH_FILE="${home_d}/.ssh/authorized_keys"
-                if [[ ! -s "$AUTH_FILE" ]] || ! ssh-keygen -lf "$AUTH_FILE" >/dev/null 2>&1; then
-                    echo -e "${RED}高危拦截：用户 ${target_u} 的 ${AUTH_FILE} 中没有合法有效的 SSH 公钥！${RESET}"
+                if [[ -f "$AUTH_FILE" ]] && grep -qE 'command="echo[[:space:]]+.*Please login as' "$AUTH_FILE" 2>/dev/null; then
+                    echo -e "${RED}警告：检测到 ${AUTH_FILE} 中包含云镜像默认拦截公钥 (Please login as ...)！${RESET}"
+                fi
+                local valid_keys_tmp
+                valid_keys_tmp=$(mktemp)
+                if [[ -s "$AUTH_FILE" ]]; then
+                    grep -vE '^[[:space:]]*(#|$)' "$AUTH_FILE" | grep -vE 'command="echo[[:space:]]+.*Please login as' > "$valid_keys_tmp" || true
+                fi
+                if [[ ! -s "$valid_keys_tmp" ]] || ! ssh-keygen -lf "$valid_keys_tmp" >/dev/null 2>&1; then
+                    rm -f "$valid_keys_tmp"
+                    echo -e "${RED}高危拦截：用户 ${target_u} 的 ${AUTH_FILE} 中没有可真实登录的有效 SSH 公钥！${RESET}"
                     pause_return
                     continue
                 fi
+                rm -f "$valid_keys_tmp"
                 if [[ "$target_u" == "root" ]]; then
                     local prl
                     prl=$(sshd -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin"{print $2; exit}' || true)
@@ -2249,7 +2314,12 @@ run_remote_audit_script() {
         if confirm_action "下载完成，确认立即执行 [${name}] 吗？"; then
             audit_log "REMOTE_TEST_RUN" "name=${name} url=${url}"
             bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}"
+            rm -f "$tmp_sc"
+            pause_return
+            return 0
         fi
+        rm -f "$tmp_sc"
+        return 0
     else
         echo -e "${RED}下载 ${name} 失败，请检查网络。${RESET}"
     fi
@@ -2268,10 +2338,11 @@ run_network_tests() {
         echo "  5. 硬盘测速与性能测试 (Aniverse)"
         echo "  6. 综合压测: YABS"
         echo "  7. 基础测试: Bench.sh"
+        echo "  8. TCP 质量与网络深度测试 (TcpQuality)"
         echo "  0. 返回上一级"
         echo -e "${MAGENTA}===============================================${RESET}"
         local test_choice=""
-        read -r -p "请选择测试项 [0-7]: " test_choice
+        read -r -p "请选择测试项 [0-8]: " test_choice
 
         case "$test_choice" in
             1) run_remote_audit_script "NodeQuality" "https://run.NodeQuality.com" ;;
@@ -2281,6 +2352,7 @@ run_network_tests() {
             5) run_remote_audit_script "Aniverse-A" "https://github.com/Aniverse/A/raw/i/a" ;;
             6) run_remote_audit_script "YABS" "https://yabs.sh" ;;
             7) run_remote_audit_script "Bench.sh" "https://bench.sh" ;;
+            8) run_remote_audit_script "TcpQuality" "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh" ;;
             0) return ;;
             *) echo -e "${RED}无效的选择！${RESET}" && sleep 1 ;;
         esac
@@ -2428,8 +2500,14 @@ manage_tools() {
                         iperf_stop=1
                         kill "$IPERF_PID" >/dev/null 2>&1 || true
                         wait "$IPERF_PID" 2>/dev/null || true
-                        [[ "$ufw_opened_tcp" -eq 1 ]] && ufw delete allow "${iperf_port}/tcp" >/dev/null 2>&1 || true
-                        [[ "$ufw_opened_udp" -eq 1 ]] && ufw delete allow "${iperf_port}/udp" >/dev/null 2>&1 || true
+                        if [[ "$ufw_opened_tcp" -eq 1 ]]; then
+                            ufw delete allow "${iperf_port}/tcp" >/dev/null 2>&1 || true
+                            ufw_opened_tcp=0
+                        fi
+                        if [[ "$ufw_opened_udp" -eq 1 ]]; then
+                            ufw delete allow "${iperf_port}/udp" >/dev/null 2>&1 || true
+                            ufw_opened_udp=0
+                        fi
                     }
                     trap cleanup_iperf3 INT TERM HUP EXIT
 
@@ -2490,9 +2568,9 @@ manage_tools() {
                 local sp_ch=""
                 read -r -p "请选择: " sp_ch
                 if [[ "$sp_ch" == "1" || "$sp_ch" == "2" ]]; then
-                    local sp_dir
+                    local sp_dir sp_interrupted=0
                     sp_dir=$(mktemp -d)
-                    trap 'rm -rf "$sp_dir"' INT TERM HUP EXIT
+                    trap 'sp_interrupted=1; rm -rf "$sp_dir"' INT TERM HUP EXIT
 
                     local sys_arch dl_url ls_arch="amd64" ls_flag="-4"
                     sys_arch=$(uname -m)
@@ -2531,7 +2609,7 @@ manage_tools() {
                         "${sp_dir}/speedtest" --accept-license --accept-gdpr "${ookla_bind[@]+"${ookla_bind[@]}"}" && official_ok=1
                     fi
 
-                    if [[ "$official_ok" -eq 0 ]]; then
+                    if [[ "$official_ok" -eq 0 && "$sp_interrupted" -eq 0 ]]; then
                         echo -e "${YELLOW}--> Ookla 不可用或受限，切换至 LibreSpeed 官方测速核心...${RESET}"
                         local ls_ver
                         ls_ver=$(get_github_latest_tag "librespeed/speedtest-cli" | sed 's/^v//')
@@ -2609,20 +2687,19 @@ if command -v flock >/dev/null 2>&1; then
     flock -n 201 || exit 0
 fi
 
-IP_FILE="/var/lib/cf_last_${CFRECORD_TYPE}_${CFRECORD_NAME}"
+IP_FILE="/var/lib/vps-manager/cf_last_${CFRECORD_TYPE}_${CFRECORD_NAME}"
+mkdir -p /var/lib/vps-manager
 WAN_IP=""
 if [[ "$CFRECORD_TYPE" == "AAAA" ]]; then
     for url in "https://api-ipv6.ip.sb/ip" "https://v6.ident.me" "https://ipv6.icanhazip.com"; do
         ip=$(curl -s6fL -A "Mozilla/5.0" -m 5 "$url" 2>/dev/null | tr -d '\r\n ')
         if [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then WAN_IP="$ip"; break; fi
     done
-    CURL_PROTO=(-6)
 else
     for url in "https://api-ipv4.ip.sb/ip" "https://api.ipify.org" "https://ipv4.icanhazip.com"; do
         ip=$(curl -s4fL -A "Mozilla/5.0" -m 5 "$url" 2>/dev/null | tr -d '\r\n ')
         if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then WAN_IP="$ip"; break; fi
     done
-    CURL_PROTO=(-4)
 fi
 
 [[ -n "$WAN_IP" ]] || { echo "[错误] 无法获取公网 IP ($CFRECORD_TYPE)"; exit 1; }
@@ -2638,21 +2715,21 @@ else
     AUTH_HEADERS=(-H "Authorization: Bearer $CFKEY")
 fi
 
-ZONE_RESP=$(curl -s "${CURL_PROTO[@]}" -m 10 -X GET "https://api.cloudflare.com/client/v4/zones?name=${CFZONE_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
+ZONE_RESP=$(curl -s -m 10 -X GET "https://api.cloudflare.com/client/v4/zones?name=${CFZONE_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
 ZONE_ID=$(echo "$ZONE_RESP" | jq -r '.result[0].id // empty' 2>/dev/null)
 [[ -n "$ZONE_ID" ]] || { echo "[错误] 获取 Zone ID 失败"; exit 1; }
 
-REC_RESP=$(curl -s "${CURL_PROTO[@]}" -m 10 -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?type=${CFRECORD_TYPE}&name=${CFRECORD_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
+REC_RESP=$(curl -s -m 10 -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?type=${CFRECORD_TYPE}&name=${CFRECORD_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
 RECORD_ID=$(echo "$REC_RESP" | jq -r '.result[0].id // empty' 2>/dev/null)
 
 if [[ -z "$RECORD_ID" ]]; then
     PAYLOAD=$(jq -n --arg t "$CFRECORD_TYPE" --arg n "$CFRECORD_NAME" --arg c "$WAN_IP" '{type:$t, name:$n, content:$c, ttl:120, proxied:false}')
-    UPDATE_RESP=$(curl -s "${CURL_PROTO[@]}" -m 10 -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
+    UPDATE_RESP=$(curl -s -m 10 -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
 else
     CUR_TTL=$(echo "$REC_RESP" | jq -r '.result[0].ttl // 120')
     CUR_PROXIED=$(echo "$REC_RESP" | jq -r '.result[0].proxied // false')
     PAYLOAD=$(jq -n --arg t "$CFRECORD_TYPE" --arg n "$CFRECORD_NAME" --arg c "$WAN_IP" --argjson ttl "$CUR_TTL" --argjson px "$CUR_PROXIED" '{type:$t, name:$n, content:$c, ttl:$ttl, proxied:$px}')
-    UPDATE_RESP=$(curl -s "${CURL_PROTO[@]}" -m 10 -X PUT "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
+    UPDATE_RESP=$(curl -s -m 10 -X PUT "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
 fi
 
 if [[ "$(echo "$UPDATE_RESP" | jq -r '.success // false' 2>/dev/null)" == "true" ]]; then
@@ -2678,7 +2755,7 @@ EOF
                     local remain_cron
                     remain_cron=$(crontab -l 2>/dev/null | grep -v "cf-ddns.sh" | grep -v "cf-v4-ddns.sh" || true)
                     if [[ -n "$remain_cron" ]]; then echo "$remain_cron" | crontab -; else crontab -r 2>/dev/null || true; fi
-                    rm -f /usr/local/sbin/cf-ddns.sh /etc/vps-manager/cf-ddns.env /var/lib/cf_last_* /root/cf-v4-ddns.sh /root/.cf* 2>/dev/null || true
+                    rm -f /usr/local/sbin/cf-ddns.sh /etc/vps-manager/cf-ddns.env /var/lib/vps-manager/cf_last_* /var/lib/cf_last_* /root/cf-v4-ddns.sh /root/.cf-id* /root/.cf-wan* /root/.cf_last_ipv4* 2>/dev/null || true
                     audit_log "DDNS_UNINSTALL" "ok"
                     echo -e "${GREEN}DDNS 已彻底清理。${RESET}"
                 fi
@@ -2829,12 +2906,24 @@ install_docker_official_apt() {
         echo -e "${RED}无法识别系统代号 (VERSION_CODENAME)，中止 APT 安装。${RESET}"
         return 1
     fi
-    apt-get update -y && apt-get "${APT_OPTS[@]}" install -y ca-certificates curl gnupg
+    if ! apt-get update -y || ! apt-get "${APT_OPTS[@]}" install -y ca-certificates curl gnupg; then
+        echo -e "${RED}Docker 前置依赖安装失败！${RESET}"
+        return 1
+    fi
     install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+    if ! curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg || [[ ! -s /etc/apt/keyrings/docker.gpg ]]; then
+        rm -f /etc/apt/keyrings/docker.gpg
+        echo -e "${RED}Docker 官方 GPG 密钥下载失败！${RESET}"
+        return 1
+    fi
     chmod a+r /etc/apt/keyrings/docker.gpg
     echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${OS_ID} ${codename} stable" > /etc/apt/sources.list.d/docker.list
-    apt-get update -y && apt-get "${APT_OPTS[@]}" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    if ! apt-get update -y || ! apt-get "${APT_OPTS[@]}" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; then
+        rm -f /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.gpg
+        apt-get update -y >/dev/null 2>&1 || true
+        echo -e "${RED}Docker 官方仓库安装失败，已清理残留源配置！${RESET}"
+        return 1
+    fi
 }
 
 install_docker() {
@@ -2875,7 +2964,7 @@ install_docker() {
                 fi
                 pause_return ;;
             3)
-                confirm_danger "高危操作：将卸载 Docker 并永久销毁 /var/lib/docker 下所有容器、镜像和数据卷！" "REMOVE_DOCKER" || continue
+                confirm_danger "高危操作：将卸载 Docker 并永久销毁 /var/lib/docker 下所有容器、镜像和数据卷！" || continue
                 systemctl stop docker >/dev/null 2>&1 || true
                 systemctl stop docker.socket >/dev/null 2>&1 || true
                 apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras || true
@@ -2922,25 +3011,27 @@ menu_docker_containers() {
             2)
                 read -r -p "输入要停止的容器 ID/名称 (空格分隔): " cids
                 read -r -a cid_arr <<< "$cids"
-                if [[ ${#cid_arr[@]} -gt 0 ]] && confirm_action "确认停止容器: ${cids}？"; then
+                if [[ ${#cid_arr[@]} -gt 0 ]]; then
+                    confirm_action "确认停止容器: ${cids}？" || continue
                     docker stop "${cid_arr[@]}" && audit_log "DOCKER_STOP" "targets=${cids}" && echo -e "${GREEN}已停止！${RESET}"
-                fi
-                pause_return ;;
+                    pause_return
+                fi ;;
             3)
                 read -r -p "输入要重启的容器 ID/名称 (空格分隔): " cids
                 read -r -a cid_arr <<< "$cids"
                 if [[ ${#cid_arr[@]} -gt 0 ]]; then
                     docker restart "${cid_arr[@]}" && audit_log "DOCKER_RESTART" "targets=${cids}" && echo -e "${GREEN}已重启！${RESET}"
-                fi
-                pause_return ;;
+                    pause_return
+                fi ;;
             4)
                 docker ps -a --format "table {{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"
                 read -r -p "输入要强制删除的容器 ID/名称 (空格分隔): " cids
                 read -r -a cid_arr <<< "$cids"
-                if [[ ${#cid_arr[@]} -gt 0 ]] && confirm_danger "即将强制销毁容器 [${cids}]！" "YES"; then
+                if [[ ${#cid_arr[@]} -gt 0 ]]; then
+                    confirm_danger "即将强制销毁容器 [${cids}]！" || continue
                     docker rm -f "${cid_arr[@]}" && audit_log "DOCKER_RM" "targets=${cids}" && echo -e "${GREEN}已删除！${RESET}"
-                fi
-                pause_return ;;
+                    pause_return
+                fi ;;
             5)
                 local cname=""
                 read -r -p "输入容器名称或 ID: " cname
@@ -2967,9 +3058,15 @@ menu_docker_containers() {
 
                     if [[ -n "$COMPOSE_DIR" && -d "$COMPOSE_DIR" ]]; then
                         echo -e "${CYAN}检测到 Compose 托管容器: dir=${COMPOSE_DIR}, service=${COMPOSE_SVC}${RESET}"
-                        if confirm_action "确认在该 Compose 目录安全执行 pull + up -d 滚动更新吗？"; then
+                        confirm_action "确认在该 Compose 目录安全执行 pull + up -d 滚动更新吗？" || continue
+                        if docker compose version >/dev/null 2>&1; then
                             (cd "$COMPOSE_DIR" && docker compose pull "$COMPOSE_SVC" && docker compose up -d "$COMPOSE_SVC")
                             audit_log "DOCKER_COMPOSE_UPDATE" "dir=${COMPOSE_DIR} svc=${COMPOSE_SVC}"
+                        elif command -v docker-compose >/dev/null 2>&1; then
+                            (cd "$COMPOSE_DIR" && docker-compose pull "$COMPOSE_SVC" && docker-compose up -d "$COMPOSE_SVC")
+                            audit_log "DOCKER_COMPOSE_UPDATE" "dir=${COMPOSE_DIR} svc=${COMPOSE_SVC}"
+                        else
+                            echo -e "${RED}未检测到 docker compose 或 docker-compose 命令！${RESET}"
                         fi
                     else
                         IMAGE_TO_PULL="${IMAGE}"
@@ -3020,26 +3117,25 @@ menu_docker_images() {
                 local -a iid_arr=()
                 read -r -p "请输入要删除的镜像 ID (空格分隔): " iids
                 read -r -a iid_arr <<< "$iids"
-                if [[ ${#iid_arr[@]} -gt 0 ]] && confirm_action "确认删除镜像: ${iids}？"; then
+                if [[ ${#iid_arr[@]} -gt 0 ]]; then
+                    confirm_action "确认删除镜像: ${iids}？" || continue
                     docker rmi "${iid_arr[@]}" && audit_log "DOCKER_RMI" "targets=${iids}" && echo -e "${GREEN}已删除！${RESET}"
-                fi
-                pause_return ;;
+                    pause_return
+                fi ;;
             2)
-                if confirm_action "确认清理所有已停止容器、未使用的镜像及缓存 (不触碰数据卷)？"; then
-                    docker system prune -a -f
-                    audit_log "DOCKER_PRUNE_SAFE" "ok"
-                    echo -e "${GREEN}安全清理完成！${RESET}"
-                fi
+                confirm_action "确认清理所有已停止容器、未使用的镜像及缓存 (不触碰数据卷)？" || continue
+                docker system prune -a -f
+                audit_log "DOCKER_PRUNE_SAFE" "ok"
+                echo -e "${GREEN}安全清理完成！${RESET}"
                 pause_return ;;
             3)
                 echo -e "${YELLOW}--> 当前孤立 (dangling) 数据卷列表：${RESET}"
                 docker volume ls -f dangling=true
                 echo ""
-                if confirm_danger "高危操作：即将永久删除以上所有未挂载的孤立数据卷！" "PRUNE_VOLUMES"; then
-                    docker volume prune -f
-                    audit_log "DOCKER_VOLUME_PRUNE" "ok"
-                    echo -e "${GREEN}孤立数据卷已清理。${RESET}"
-                fi
+                confirm_danger "高危操作：即将永久删除以上所有未挂载的孤立数据卷！" || continue
+                docker volume prune -f
+                audit_log "DOCKER_VOLUME_PRUNE" "ok"
+                echo -e "${GREEN}孤立数据卷已清理。${RESET}"
                 pause_return ;;
             0) return ;;
         esac
@@ -3118,8 +3214,14 @@ menu_docker_config() {
                 if [[ "$mirror_url" =~ ^https?://[^[:space:]]+ ]]; then
                     local temp_file
                     temp_file=$(mktemp)
-                    if [[ -s "$daemon_file" ]] && jq empty "$daemon_file" >/dev/null 2>&1; then
-                        jq --arg url "$mirror_url" '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + [$url] | unique)' "$daemon_file" > "$temp_file"
+                    if [[ -s "$daemon_file" ]]; then
+                        if jq empty "$daemon_file" >/dev/null 2>&1; then
+                            jq --arg url "$mirror_url" '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + [$url] | unique)' "$daemon_file" > "$temp_file"
+                        else
+                            cp -a "$daemon_file" "${daemon_file}.broken_$(date +%s)"
+                            echo -e "${YELLOW}检测到原 daemon.json 语法损坏，已自动备份并重建。${RESET}"
+                            jq -n --arg url "$mirror_url" '{"registry-mirrors": [$url]}' > "$temp_file"
+                        fi
                     else
                         jq -n --arg url "$mirror_url" '{"registry-mirrors": [$url]}' > "$temp_file"
                     fi
@@ -3155,8 +3257,14 @@ menu_docker_config() {
                 fi
                 local temp_file
                 temp_file=$(mktemp)
-                if [[ -s "$daemon_file" ]] && jq empty "$daemon_file" >/dev/null 2>&1; then
-                    jq --arg subnet "$ipv6_subnet" '. + {"ipv6": true, "fixed-cidr-v6": $subnet, "ip6tables": true}' "$daemon_file" > "$temp_file"
+                if [[ -s "$daemon_file" ]]; then
+                    if jq empty "$daemon_file" >/dev/null 2>&1; then
+                        jq --arg subnet "$ipv6_subnet" '. + {"ipv6": true, "fixed-cidr-v6": $subnet, "ip6tables": true}' "$daemon_file" > "$temp_file"
+                    else
+                        cp -a "$daemon_file" "${daemon_file}.broken_$(date +%s)"
+                        echo -e "${YELLOW}检测到原 daemon.json 语法损坏，已自动备份并重建。${RESET}"
+                        jq -n --arg subnet "$ipv6_subnet" '{"ipv6": true, "fixed-cidr-v6": $subnet, "ip6tables": true}' > "$temp_file"
+                    fi
                 else
                     jq -n --arg subnet "$ipv6_subnet" '{"ipv6": true, "fixed-cidr-v6": $subnet, "ip6tables": true}' > "$temp_file"
                 fi
@@ -3176,8 +3284,14 @@ menu_docker_config() {
             5)
                 local temp_file
                 temp_file=$(mktemp)
-                if [[ -s "$daemon_file" ]] && jq empty "$daemon_file" >/dev/null 2>&1; then
-                    jq '. + {"log-driver": "json-file", "log-opts": {"max-size": "50m", "max-file": "3"}}' "$daemon_file" > "$temp_file"
+                if [[ -s "$daemon_file" ]]; then
+                    if jq empty "$daemon_file" >/dev/null 2>&1; then
+                        jq '. + {"log-driver": "json-file", "log-opts": {"max-size": "50m", "max-file": "3"}}' "$daemon_file" > "$temp_file"
+                    else
+                        cp -a "$daemon_file" "${daemon_file}.broken_$(date +%s)"
+                        echo -e "${YELLOW}检测到原 daemon.json 语法损坏，已自动备份并重建。${RESET}"
+                        jq -n '{"log-driver": "json-file", "log-opts": {"max-size": "50m", "max-file": "3"}}' > "$temp_file"
+                    fi
                 else
                     jq -n '{"log-driver": "json-file", "log-opts": {"max-size": "50m", "max-file": "3"}}' > "$temp_file"
                 fi
@@ -3327,9 +3441,9 @@ main_menu() {
         echo -e "  ${YELLOW}3.${RESET} 实用工具箱 (测速 / DDNS / DNS / 网络探针)"
         echo -e "  ${YELLOW}4.${RESET} 综合安全防御配置 (UFW / Fail2Ban / SSH)"
         echo -e "  ${YELLOW}5.${RESET} 内核管理与安全清理 (保留回滚内核)"
-        echo -e "  ${YELLOW}6.${RESET} 综合测试脚本合集 (需人工确认)"
+        echo -e "  ${YELLOW}6.${RESET} 综合测试脚本合集 (NQ / 解锁 / TcpQuality / YABS)"
         echo -e "  ${YELLOW}7.${RESET} Docker 综合管理"
-        echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，需输入 REBOOT 确认)"
+        echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
         echo -e "  ${WHITE}0.${RESET} 退出脚本"
         echo -e "${MAGENTA}=========================================================${RESET}"
 
@@ -3344,7 +3458,7 @@ main_menu() {
             6) run_network_tests ;;
             7) menu_docker_main ;;
             9)
-                if confirm_danger "警告：即将重启整台生产服务器，所有在线服务和 SSH 会话将中断！" "REBOOT"; then
+                if confirm_danger "警告：即将重启整台生产服务器，所有在线服务和 SSH 会话将中断！"; then
                     audit_log "SYSTEM_REBOOT" "manual_menu"
                     reboot
                 fi ;;
