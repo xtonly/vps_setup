@@ -3,7 +3,7 @@ set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合管理与安全运维工具 (v7.1.1 生产加固版)
+# VPS 综合管理与安全运维工具 (v7.1.2 生产加固版)
 # 适用系统: Debian / Ubuntu (仅支持 dpkg/apt 系列)
 # 生产级特性:
 #   - 严禁启动即自动 apt upgrade；所有基线变更均按需显式确认
@@ -28,6 +28,67 @@ MAGENTA='\033[1;35m'
 CYAN='\033[1;36m'
 WHITE='\033[1;37m'
 RESET='\033[0m'
+
+# ================== 自适应 UI 排版引擎 ==================
+UI_DEFAULT_WIDTH=72
+
+ui_display_width() {
+    local text="${1:-}"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys, unicodedata; print(sum(2 if unicodedata.east_asian_width(c) in ("F","W") else 1 for c in sys.argv[1]))' "$text" 2>/dev/null && return 0
+    fi
+    local chars bytes
+    chars=$(LC_ALL=C.UTF-8 bash -c 'printf "%s" "$1" | { read -r s || true; printf "%d" "${#s}"; }' _ "$text" 2>/dev/null || printf '%d' "${#text}")
+    bytes=$(LC_ALL=C bash -c 'printf "%s" "$1" | wc -c' _ "$text" 2>/dev/null || printf '%d' "${#text}")
+    if (( bytes > chars )); then
+        echo $(( chars + (bytes - chars) / 2 ))
+    else
+        echo "$chars"
+    fi
+}
+
+ui_line() {
+    local ch="${1:-=}"
+    local width="${2:-$UI_DEFAULT_WIDTH}"
+    local line=""
+    printf -v line '%*s' "$width" ''
+    line=${line// /$ch}
+    echo -e "${MAGENTA}${line}${RESET}"
+}
+
+ui_header() {
+    local title="${1:-}"
+    local width="${2:-$UI_DEFAULT_WIDTH}"
+    local tw pad left right l_str="" r_str=""
+    tw=$(ui_display_width "$title")
+    if (( tw + 6 > width )); then
+        width=$((tw + 6))
+    fi
+    pad=$((width - tw - 2))
+    left=$((pad / 2))
+    right=$((pad - left))
+    printf -v l_str '%*s' "$left" ''
+    printf -v r_str '%*s' "$right" ''
+    l_str=${l_str// /=}
+    r_str=${r_str// /=}
+    echo -e "${MAGENTA}${l_str}${CYAN} ${title} ${MAGENTA}${r_str}${RESET}"
+}
+
+ui_banner() {
+    local title="${1:-}"
+    local width="${2:-$UI_DEFAULT_WIDTH}"
+    local tw pad left l_str=""
+    tw=$(ui_display_width "$title")
+    if (( tw + 4 > width )); then
+        width=$((tw + 4))
+    fi
+    pad=$((width - tw))
+    left=$((pad / 2))
+    printf -v l_str '%*s' "$left" ''
+    ui_line "=" "$width"
+    echo -e "${CYAN}${l_str}${title}${RESET}"
+    ui_line "=" "$width"
+}
 
 # ================== 全局路径与状态 ==================
 SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.1.1 生产加固版)"
@@ -363,8 +424,8 @@ load_system_info() {
     fi
     CPU_MODEL=$(echo "$CPU_MODEL" | sed 's/^[ \t]*//' | sed -e 's/(R)//g' -e 's/(TM)//g' -e 's/ CPU//g' -e 's/ Processor//g' -e 's/ \+/ /g')
     [[ -z "$CPU_MODEL" ]] && CPU_MODEL="$(uname -m)"
-    if [[ ${#CPU_MODEL} -gt 28 ]]; then
-        CPU_MODEL="${CPU_MODEL:0:25}..."
+    if [[ ${#CPU_MODEL} -gt 44 ]]; then
+        CPU_MODEL="${CPU_MODEL:0:41}..."
     fi
     CPU_INFO="${CPU_CORES} Core(s) | ${CPU_MODEL}"
 
@@ -413,8 +474,8 @@ load_system_info() {
 
     [[ -z "$IP_ASN" ]] && IP_ASN="Unknown ASN"
     [[ -z "$IP_LOC" || "$IP_LOC" == " / " ]] && IP_LOC="Unknown Location"
-    if [[ ${#IP_ASN} -gt 38 ]]; then
-        IP_ASN="${IP_ASN:0:35}..."
+    if [[ ${#IP_ASN} -gt 52 ]]; then
+        IP_ASN="${IP_ASN:0:49}..."
     fi
 }
 
@@ -425,9 +486,9 @@ setup_hostname() {
     clear
     local cur_hostname new_hostname tmp_hosts
     cur_hostname=$(hostname)
-    echo -e "${CYAN}================ 系统主机名 (Hostname) 设置 ================${RESET}"
+    ui_header "系统主机名 (Hostname) 设置"
     echo -e " ${BLUE}当前主机名:${RESET} ${GREEN}${cur_hostname}${RESET}"
-    echo -e "${MAGENTA}------------------------------------------------------------${RESET}"
+    ui_line "-"
     read -r -p "请输入新的主机名 (仅支持字母/数字/连字符/点，输入 0 或直接回车取消): " new_hostname
     new_hostname=$(echo "$new_hostname" | tr -d '[:space:]')
 
@@ -536,14 +597,14 @@ EOF
 manage_swap() {
     while true; do
         clear
-        echo -e "${CYAN}=================== Swap 虚拟内存综合管理 ===================${RESET}"
+        ui_header "Swap 虚拟内存综合管理"
         local -a swap_lines=()
         mapfile -t swap_lines < <(awk 'NR>1 {print $1, $2, int($3/1024), int($4/1024)}' /proc/swaps 2>/dev/null)
 
         local cur_swappiness
         cur_swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo "60")
         echo -e " ${BLUE}Swappiness 权重:${RESET} ${WHITE}${cur_swappiness}${RESET} (数值越小越优先使用物理内存)"
-        echo -e "${MAGENTA}-------------------------------------------------------------${RESET}"
+        ui_line "-"
 
         if [[ ${#swap_lines[@]} -eq 0 ]]; then
             echo -e " ${YELLOW}当前状态: 系统中未启用任何 Swap 虚拟内存${RESET}"
@@ -557,13 +618,13 @@ manage_swap() {
             done
         fi
 
-        echo -e "${MAGENTA}-------------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 创建 / 修改 Swap 容量 (安全替换模式)"
         echo "  2. 彻底删除所有 Swap (高危操作需二次确认)"
         echo "  3. 按序号单独删除指定 Swap 项"
         echo "  4. 调整 vm.swappiness 参数 (推荐 10)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}=============================================================${RESET}"
+        ui_line "="
         local sw_choice=""
         read -r -p "请选择操作 [0-4]: " sw_choice
 
@@ -836,12 +897,12 @@ update_grub_ipv6_param() {
 manage_ipv6() {
     while true; do
         clear
-        echo -e "${CYAN}================ 系统 IPv6 状态管理 ================${RESET}"
+        ui_header "系统 IPv6 状态管理"
         echo "  1. 温和禁用 IPv6 (推荐：禁用外网/默认接口，保留 lo 防服务崩溃)"
         echo "  2. 彻底禁用 IPv6 (内核级 ipv6.disable=1，可能影响 Nginx/Java 等)"
         echo "  3. 恢复开启 IPv6 (移除禁用配置 + 自动同步 Shoes)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}----------------------------------------------------${RESET}"
+        ui_line "-"
         local ipv6_choice=""
         read -r -p "请选择操作 [0-3]: " ipv6_choice
 
@@ -897,7 +958,7 @@ EOF
 menu_baseline_init() {
     while true; do
         clear
-        echo -e "${CYAN}============= 生产基线初始化 (按需显式操作) =============${RESET}"
+        ui_header "生产基线初始化 (按需显式操作)"
         echo "  1. 安装基础工具依赖 (curl/wget/socat/cron/sudo/jq/bc/gnupg)"
         echo "  2. 预览并执行系统安全更新 (apt-get upgrade)"
         echo "  3. 配置 IPv4 优先 (/etc/gai.conf)"
@@ -905,7 +966,7 @@ menu_baseline_init() {
         echo "  5. 启用 BBR + FQ 拥塞控制 (需内核支持)"
         echo "  6. [仅 Debian] 配置官方 HTTPS Backports 源"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}=========================================================${RESET}"
+        ui_line "="
         local b_ch=""
         read -r -p "请选择 [0-6]: " b_ch
         case "$b_ch" in
@@ -996,13 +1057,13 @@ EOF
 menu_system_base() {
     while true; do
         clear
-        echo -e "${CYAN}================= [1] 系统基础与基线设置 =================${RESET}"
+        ui_header "[1] 系统基础与基线设置"
         echo "  1. 修改 系统主机名 (Hostname)"
         echo "  2. 管理 Swap 虚拟内存 (安全替换 / 删除)"
         echo "  3. 管理 IPv6 状态 (温和/彻底禁用 / 恢复)"
         echo "  4. 生产基线初始化 (按需安装工具/安全更新/Chrony/BBR)"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}==========================================================${RESET}"
+        ui_line "="
         local choice=""
         read -r -p "请选择 [0-4]: " choice
         case "$choice" in
@@ -1261,7 +1322,7 @@ manage_kernel() {
 
     while true; do
         clear
-        echo -e "${CYAN}=========== [5] 系统内核管理 (虚拟化: ${virt_type}) ===========${RESET}"
+        ui_header "[5] 系统内核管理 (虚拟化: ${virt_type})"
         if [[ "$OS_ID" == "debian" ]]; then
             echo "  1. 安装 稳定版内核 (${DEBIAN_STABLE_PKG})"
             echo "  2. 安装 Backports 最新内核 (${DEBIAN_STABLE_PKG})"
@@ -1272,7 +1333,7 @@ manage_kernel() {
         echo "  3. 查看 当前已安装内核包"
         echo "  4. 清理 冗余旧内核 (强制保留当前 + 最新备用)"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}======================================================${RESET}"
+        ui_line "="
         local kernel_choice=""
         read -r -p "请选择 [0-4]: " kernel_choice
 
@@ -1424,12 +1485,12 @@ check_kernel_notice() {
 # ==============================================
 run_eshoes() {
     clear
-    echo -e "${CYAN}========= E-Shoes 代理节点部署 (生产安全模式) =========${RESET}"
+    ui_header "E-Shoes 代理节点部署 (生产安全模式)"
     echo -e "${YELLOW}安全提示：在生产环境直接执行远程第三方脚本存在供应链风险。${RESET}"
     echo "  1. 使用本地已审计的脚本 (/root/eshoes.sh)"
     echo "  2. 从 GitHub 拉取并人工复核 SHA256 与源码后再执行"
     echo "  0. 返回"
-    echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+    ui_line "-"
     local es_ch=""
     read -r -p "请选择 [0-2]: " es_ch
     case "$es_ch" in
@@ -1452,7 +1513,7 @@ run_eshoes() {
                     echo -e "${BLUE}SHA256:${RESET} $(sha256sum "$tmp_sh" | awk '{print $1}')"
                     echo -e "${BLUE}前 25 行预览:${RESET}"
                     head -n 25 "$tmp_sh"
-                    echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+                    ui_line "-"
                     if confirm_action "已完成人工复核，确认保存至 /root/eshoes.sh 并执行吗？"; then
                         mv -f "$tmp_sh" /root/eshoes.sh
                         chmod 700 /root/eshoes.sh
@@ -1666,7 +1727,7 @@ manage_caddy() {
 
     while true; do
         clear
-        echo -e "${CYAN}=============== EasyCaddy 反向代理管理 ===============${RESET}"
+        ui_header "EasyCaddy 反向代理管理"
         local caddy_ver="" caddy_status
         if check_caddy_installed; then
             caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
@@ -1681,7 +1742,7 @@ manage_caddy() {
             echo -e " ${BLUE}核心组件:${RESET} ${RED}未安装${RESET}"
         fi
 
-        echo -e "${MAGENTA}------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 一键安装 Caddy"
         echo "  2. 配置并启用反向代理 (带 validate 校验与热重载)"
         echo "  3. 查看代理列表与状态"
@@ -1690,7 +1751,7 @@ manage_caddy() {
         echo "  6. 更新 Caddy 核心版本"
         echo "  7. 彻底卸载 Caddy (高危需确认)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}======================================================${RESET}"
+        ui_line "="
         local caddy_choice=""
         read -r -p "  请选择操作 [0-7]: " caddy_choice
 
@@ -1848,11 +1909,11 @@ EOF
 menu_services() {
     while true; do
         clear
-        echo -e "${CYAN}================= [2] 网络与节点服务 =================${RESET}"
+        ui_header "[2] 网络与节点服务"
         echo "  1. 部署 E-Shoes 代理节点 (审计安全模式)"
         echo "  2. 部署 EasyCaddy 反向代理系统"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}======================================================${RESET}"
+        ui_line "="
         local choice=""
         read -r -p "请选择: " choice
         case "$choice" in
@@ -1998,16 +2059,16 @@ manage_ufw() {
         else
             ufw_status="${RED}未安装/未启用${RESET}"
         fi
-        echo -e "${CYAN}==================== UFW 防火墙管理 ====================${RESET}"
+        ui_header "UFW 防火墙管理"
         echo -e " ${BLUE}状态:${RESET} $ufw_status"
-        echo -e "${MAGENTA}--------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 安装并安全启用 UFW (启用前扫描对外监听端口)"
         echo "  2. 放行端口 (Allow)"
         echo "  3. 封禁端口 (Deny)"
         echo "  4. 查看与删除规则"
         echo "  5. 彻底卸载 UFW (高危需确认)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}========================================================${RESET}"
+        ui_line "="
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -2019,7 +2080,7 @@ manage_ufw() {
 
                 echo -e "\n${YELLOW}--> 当前系统对外监听端口扫描结果 (非 127.0.0.1 / ::1)：${RESET}"
                 ss -tulnp 2>/dev/null | awk 'NR==1 || ($5 !~ /^127\./ && $5 !~ /^\[?::1\]?:/)' || true
-                echo -e "${MAGENTA}--------------------------------------------------------${RESET}"
+                ui_line "-"
                 echo -e "${YELLOW}提醒：启用 UFW 默认拒绝入站后，上述未被放行的业务端口将被阻断！${RESET}"
                 if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker; then
                     echo -e "${RED}警告：检测到 Docker 运行中，Docker 默认直接操作 iptables 并绕过 UFW 规则！${RESET}"
@@ -2094,15 +2155,15 @@ manage_fail2ban() {
         clear
         local f2b_status
         if systemctl is-active fail2ban >/dev/null 2>&1; then f2b_status="${GREEN}运行中${RESET}"; else f2b_status="${RED}未安装/未启用${RESET}"; fi
-        echo -e "${CYAN}======================= Fail2Ban 防爆破 =======================${RESET}"
+        ui_header "Fail2Ban 防爆破"
         echo -e " ${BLUE}状态:${RESET} $f2b_status"
-        echo -e "${MAGENTA}---------------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 安装并启用 SSH 防爆破 (独立 jail.d 配置不覆盖现有规则)"
         echo "  2. 修改 SSH 防爆破参数"
         echo "  3. 解封 IP 列表"
         echo "  4. 彻底卸载 Fail2Ban (高危需确认)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}===============================================================${RESET}"
+        ui_line "="
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -2216,15 +2277,15 @@ manage_ssh() {
         clear
         local CURRENT_SSH_PORT
         CURRENT_SSH_PORT=$(get_current_ssh_port)
-        echo -e "${CYAN}========================= SSH 安全配置 =========================${RESET}"
+        ui_header "SSH 安全配置"
         echo -e " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
-        echo -e "${MAGENTA}----------------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 修改登录端口 (双端口过渡 + Banner 实测 + 人工确认关旧端口)"
         echo "  2. 生成 ED25519 密钥对 (不建议生产长期在服务端生成私钥)"
         echo "  3. 导入已有公钥 (推荐)"
         echo "  4. 彻底禁用密码登录 (带目标用户公钥与防锁死校验 + 自动回滚)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}================================================================${RESET}"
+        ui_line "="
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -2400,12 +2461,12 @@ manage_ssh() {
 menu_security() {
     while true; do
         clear
-        echo -e "${CYAN}===================== [4] 综合安全防御 =====================${RESET}"
+        ui_header "[4] 综合安全防御"
         echo "  1. 独立管理 UFW 防火墙"
         echo "  2. 独立管理 Fail2Ban 策略"
         echo "  3. 管理 SSH 端口与密钥登录"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}============================================================${RESET}"
+        ui_line "="
         local choice=""
         read -r -p "请选择: " choice
         case "$choice" in
@@ -2519,7 +2580,7 @@ run_backtrace_test() {
 run_network_tests() {
     while true; do
         clear
-        echo -e "${CYAN}============= [6] 综合测试脚本合集 =============${RESET}"
+        ui_header "[6] 综合测试脚本合集"
         echo "  1. NodeQuality 综合节点测试"
         echo "  2. IP 质量与欺诈分数查询 (IPQuality)"
         echo "  3. 三网网络质量综合体检 (NetQuality)"
@@ -2531,7 +2592,7 @@ run_network_tests() {
         echo "  9. 基础测试: Bench.sh"
         echo "  10. TCP 质量与网络深度测试 (TcpQuality)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}===============================================${RESET}"
+        ui_line "="
         local test_choice=""
         read -r -p "请选择测试项 [0-10]: " test_choice
 
@@ -2554,7 +2615,7 @@ run_network_tests() {
 
 set_dns() {
     clear
-    echo -e "${CYAN}============= DNS 地址修改工具 =============${RESET}"
+    ui_header "DNS 地址修改工具"
     echo "  1. Google DNS (8.8.8.8, 8.8.4.4)"
     echo "  2. Cloudflare DNS (1.1.1.1, 1.0.0.1)"
     echo "  3. 阿里 DNS (223.5.5.5, 223.6.6.6)"
@@ -2562,7 +2623,7 @@ set_dns() {
     echo "  5. 手动输入自定义 DNS"
     echo "  6. 恢复系统原有/默认 DNS 配置"
     echo "  0. 返回上一级"
-    echo -e "${MAGENTA}--------------------------------------------${RESET}"
+    ui_line "-"
     local dns_choice=""
     read -r -p "请选择 [0-6]: " dns_choice
 
@@ -2651,7 +2712,7 @@ ensure_nexttrace() {
 manage_tools() {
     while true; do
         clear
-        echo -e "${CYAN}================= [3] 实用工具箱 =================${RESET}"
+        ui_header "[3] 实用工具箱"
         echo "  1. 测速节点: iperf3 (自定义端口/即开即关)"
         echo "  2. 简易面板: Docker SpeedTest (端口 2333)"
         echo "  3. 网络测速: Speedtest (Ookla / LibreSpeed，不改全局 DNS)"
@@ -2664,18 +2725,18 @@ manage_tools() {
         echo "  10. 流量监控: e-Traffic"
         echo "  11. 网络测速: Cloudflare 测速"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}==================================================${RESET}"
+        ui_line "="
         local tool_choice=""
         read -r -p "请选择操作 [0-11]: " tool_choice
 
         case "$tool_choice" in
             1)
                 clear
-                echo -e "${CYAN}========= iperf3 测速服务端 =========${RESET}"
+                ui_header "iperf3 测速服务端"
                 echo "  1. 开启测速模式 (测试完自动关闭)"
                 echo "  2. 彻底卸载 iperf3"
                 echo "  0. 返回上一级"
-                echo -e "${MAGENTA}-------------------------------------${RESET}"
+                ui_line "-"
                 local ip_ch=""
                 read -r -p "请选择: " ip_ch
                 if [[ "$ip_ch" == "1" ]]; then
@@ -2767,12 +2828,12 @@ manage_tools() {
 
             3)
                 clear
-                echo -e "${CYAN}========= Speedtest 绿色免安装版 (安全模式) =========${RESET}"
+                ui_header "Speedtest 绿色免安装版 (安全模式)"
                 echo "  1. 立即运行测试 (IPv4 出口)"
                 echo "  2. 强制使用 IPv6 运行测试"
                 echo "  3. 清理临时测速文件"
                 echo "  0. 返回上一级"
-                echo -e "${MAGENTA}-----------------------------------------------------${RESET}"
+                ui_line "-"
                 local sp_ch=""
                 read -r -p "请选择: " sp_ch
                 if [[ "$sp_ch" == "1" || "$sp_ch" == "2" ]]; then
@@ -2842,12 +2903,12 @@ manage_tools() {
 
             4)
                 clear
-                echo -e "${CYAN}========= Cloudflare DDNS 管理 (双栈安全版) =========${RESET}"
+                ui_header "Cloudflare DDNS 管理 (双栈安全版)"
                 echo "  1. 部署/更新 DDNS (凭据分离 / 支持 A 与 AAAA)"
                 echo "  2. 立即手动强制同步"
                 echo "  3. 彻底卸载 DDNS"
                 echo "  0. 返回上一级"
-                echo -e "${MAGENTA}-----------------------------------------------------${RESET}"
+                ui_line "-"
                 local ddns_ch=""
                 read -r -p "请选择: " ddns_ch
                 if [[ "$ddns_ch" == "1" ]]; then
@@ -2972,13 +3033,13 @@ EOF
 
             5)
                 clear
-                echo -e "${CYAN}========= NextTrace 智能路由追踪 =========${RESET}"
+                ui_header "NextTrace 智能路由追踪"
                 echo "  1. 一键三网 TCP 回程追踪 (nexttrace -T --fast-trace，推荐)"
                 echo "  2. 一键三网 ICMP 回程追踪 (nexttrace --fast-trace)"
                 echo "  3. 自定义目标路由追踪 (IP / 域名)"
                 echo "  4. 彻底卸载 NextTrace"
                 echo "  0. 返回"
-                echo -e "${MAGENTA}------------------------------------------${RESET}"
+                ui_line "-"
                 local nt_ch=""
                 read -r -p "请选择 [0-4]: " nt_ch
                 case "$nt_ch" in
@@ -3008,7 +3069,7 @@ EOF
 
             6)
                 clear
-                echo -e "${CYAN}========= MTR 路由监控 =========${RESET}"
+                ui_header "MTR 路由监控"
                 echo "  1. 运行监控测试"
                 echo "  2. 彻底卸载 MTR"
                 echo "  0. 返回"
@@ -3032,7 +3093,7 @@ EOF
 
             8)
                 clear
-                echo -e "${CYAN}========= TCPING 端口检测 =========${RESET}"
+                ui_header "TCPING 端口检测"
                 echo "  1. 运行端口测试"
                 echo "  2. 彻底卸载 TCPING"
                 echo "  0. 返回"
@@ -3088,7 +3149,7 @@ EOF
 
             11)
                 clear
-                echo -e "${CYAN}================= Cloudflare 测速模块 =================${RESET}"
+                ui_header "Cloudflare 测速模块"
                 echo "  1. 容器无痕运行 CLI 版"
                 echo "  2. 原生 Bash 下载测速 (100MB)"
                 echo "  0. 返回"
@@ -3152,12 +3213,12 @@ install_docker_official_apt() {
 install_docker() {
     while true; do
         clear
-        echo -e "${CYAN}============ Docker 引擎部署与安全维护 ============${RESET}"
+        ui_header "Docker 引擎部署与安全维护"
         echo "  1. 部署 Docker 引擎 (官方 GPG 签名 APT 仓库)"
         echo "  2. 安全升级 Docker 引擎 (保留 daemon.json 与服务配置)"
         echo "  3. 彻底卸载 Docker 及清理所有容器数据 (高危需确认)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}---------------------------------------------------${RESET}"
+        ui_line "-"
         local docker_ch=""
         read -r -p "请选择 [0-3]: " docker_ch
 
@@ -3204,11 +3265,11 @@ install_docker() {
 menu_docker_containers() {
     while true; do
         clear
-        echo -e "${CYAN}================ 容器操作管理 ================${RESET}"
+        ui_header "容器操作管理"
         if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
         echo -e "  ${YELLOW}--> 当前运行的容器列表：${RESET}"
         docker ps --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"
-        echo -e "${MAGENTA}----------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 启动指定容器"
         echo "  2. 停止指定容器"
         echo "  3. 重启指定容器"
@@ -3217,7 +3278,7 @@ menu_docker_containers() {
         echo "  6. 查看容器日志 (logs)"
         echo "  7. 安全更新容器 (Compose 自动滚动 / 独立容器 Digest 检查)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}==============================================${RESET}"
+        ui_line "="
         local c_choice="" cids=""
         local -a cid_arr=()
         read -r -p "请选择操作 [0-7]: " c_choice
@@ -3321,16 +3382,16 @@ menu_docker_containers() {
 menu_docker_images() {
     while true; do
         clear
-        echo -e "${CYAN}================ 镜像与安全清理管理 ================${RESET}"
+        ui_header "镜像与安全清理管理"
         if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
         echo -e "  ${YELLOW}--> 本地镜像列表：${RESET}"
         docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}"
-        echo -e "${MAGENTA}----------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 删除指定镜像"
         echo "  2. 清理无用镜像/停止容器/构建缓存 (安全模式：保留所有 Volume 数据卷)"
         echo "  3. 清理孤立数据卷 (高危：先列清单 + 独立二次确认)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}====================================================${RESET}"
+        ui_line "="
         local i_choice=""
         read -r -p "请选择操作 [0-3]: " i_choice
 
@@ -3393,7 +3454,7 @@ menu_docker_config() {
 
     while true; do
         clear
-        echo -e "${CYAN}============ Docker 守护进程安全配置 ============${RESET}"
+        ui_header "Docker 守护进程安全配置"
         if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
         if ! command -v jq >/dev/null 2>&1; then echo -e "${RED}需先安装 jq 工具 (菜单 1->4)！${RESET}"; pause_return; return; fi
 
@@ -3408,14 +3469,14 @@ menu_docker_config() {
         [[ -n "$current_mirrors" ]] && echo -e "${GREEN}    $current_mirrors${RESET}" || echo -e "${WHITE}    未配置${RESET}"
         echo -e " ${BLUE}IPv6 状态 :${RESET} $(if [[ "$ipv6_status" == "true" ]]; then echo -e "${GREEN}已启用${RESET}"; else echo -e "${YELLOW}未启用${RESET}"; fi)"
         echo -e " ${BLUE}日志驱动  :${RESET} ${WHITE}${log_driver}${RESET}"
-        echo -e "${MAGENTA}-------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 添加全局镜像加速器 (立即验证重启)"
         echo "  2. 清空所有镜像加速器"
         echo "  3. 启用 Docker 内部 IPv6 支持 (严格 CIDR 校验)"
         echo "  4. 禁用 Docker 内部 IPv6 支持"
         echo "  5. 一键开启容器日志轮转限制 (json-file max-size=50m, max-file=3)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}=================================================${RESET}"
+        ui_line "="
         local conf_choice=""
         read -r -p "请选择操作 [0-5]: " conf_choice
 
@@ -3531,7 +3592,7 @@ menu_docker_config() {
 menu_docker_watchtower() {
     while true; do
         clear
-        echo -e "${CYAN}=============== Watchtower 自动更新管理 ===============${RESET}"
+        ui_header "Watchtower 自动更新管理"
         if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
 
         local watchtower_id wt_status
@@ -3543,12 +3604,12 @@ menu_docker_watchtower() {
             echo -e " ${BLUE}运行状态:${RESET} ${YELLOW}未部署${RESET}"
         fi
 
-        echo -e "${MAGENTA}-------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 部署安全版自动更新 (强制 --label-enable，仅更新标记容器)"
         echo "  2. 删除 Watchtower"
         echo "  3. 查看 Watchtower 日志"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}=======================================================${RESET}"
+        ui_line "="
         local wt_choice=""
         read -r -p "请选择操作 [0-3]: " wt_choice
 
@@ -3597,7 +3658,7 @@ menu_docker_watchtower() {
 menu_docker_main() {
     while true; do
         clear
-        echo -e "${CYAN}==================== [7] Docker 综合管理 ====================${RESET}"
+        ui_header "[7] Docker 综合管理"
         if command -v docker >/dev/null 2>&1; then
             local dk_ver
             dk_ver=$(docker -v | awk '{print $3}' | tr -d ',')
@@ -3605,14 +3666,14 @@ menu_docker_main() {
         else
             echo -e " ${BLUE}Docker 状态:${RESET} ${RED}未安装${RESET}"
         fi
-        echo -e "${MAGENTA}-------------------------------------------------------------${RESET}"
+        ui_line "-"
         echo "  1. 引擎管理: Docker 官方 APT 部署 / 安全升级 / 卸载"
         echo "  2. 容器管家: 启停 / 日志 / Compose 安全更新"
         echo "  3. 镜像清理: 删除镜像 / 安全清理 (保数据卷) / 孤立卷清理"
         echo "  4. 守护配置: 加速器 / IPv6 (CIDR 校验) / 日志轮转"
         echo "  5. 自动维护: Watchtower (--label-enable 安全模式)"
         echo "  0. 返回主菜单"
-        echo -e "${MAGENTA}=============================================================${RESET}"
+        ui_line "="
         local d_main_choice=""
         read -r -p "请选择操作 [0-5]: " d_main_choice
 
@@ -3643,22 +3704,24 @@ main_menu() {
         DISK_PCT=$(df -Ph / | awk 'NR==2 {print $5}')
         DISK_INFO="${DISK_USED} / ${DISK_TOTAL} (${DISK_PCT})"
 
+        local main_w="$UI_DEFAULT_WIDTH" title_w
+        title_w=$(ui_display_width "$SCRIPT_TITLE")
+        (( title_w + 4 > main_w )) && main_w=$((title_w + 4))
+
         clear
-        echo -e "${MAGENTA}=========================================================${RESET}"
-        echo -e "${CYAN}         ${SCRIPT_TITLE}         ${RESET}"
-        echo -e "${MAGENTA}=========================================================${RESET}"
+        ui_banner "$SCRIPT_TITLE" "$main_w"
         echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME} ($(detect_virt_type))${RESET}"
         echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
         echo -e " ${BLUE}CPU 信息 :${RESET} ${WHITE}${CPU_INFO}${RESET}"
         echo -e " ${BLUE}内存状态 :${RESET} ${WHITE}${RAM_INFO}${RESET}"
         echo -e " ${BLUE}硬盘占用 :${RESET} ${WHITE}${DISK_INFO}${RESET}"
-        echo -e "${MAGENTA}---------------------------------------------------------${RESET}"
+        ui_line "-" "$main_w"
         echo -e " ${BLUE}内网 IPv4:${RESET} ${WHITE}${LOCAL_IP_STR}${RESET}"
         echo -e " ${BLUE}公网 IPv4:${RESET} ${GREEN}${PUBLIC_IPV4}${RESET}"
         echo -e " ${BLUE}公网 IPv6:${RESET} ${GREEN}${PUBLIC_IPV6}${RESET}"
         echo -e " ${BLUE}网络 ASN :${RESET} ${WHITE}${IP_ASN}${RESET}"
         echo -e " ${BLUE}地理位置 :${RESET} ${WHITE}${IP_LOC}${RESET}"
-        echo -e "${MAGENTA}---------------------------------------------------------${RESET}"
+        ui_line "-" "$main_w"
         echo -e "  ${YELLOW}1.${RESET} 系统基础与基线设置 (主机名 / Swap / IPv6 / 基线)"
         echo -e "  ${YELLOW}2.${RESET} 节点创建与反代 (E-Shoes / EasyCaddy)"
         echo -e "  ${YELLOW}3.${RESET} 实用工具箱 (测速 / DDNS / DNS / 网络探针)"
@@ -3668,7 +3731,7 @@ main_menu() {
         echo -e "  ${YELLOW}7.${RESET} Docker 综合管理"
         echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
         echo -e "  ${WHITE}0.${RESET} 退出脚本"
-        echo -e "${MAGENTA}=========================================================${RESET}"
+        ui_line "=" "$main_w"
 
         local choice=""
         read -r -p "  请输入选项: " choice
