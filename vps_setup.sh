@@ -2386,21 +2386,14 @@ run_remote_audit_script() {
     clear
     echo -e "${YELLOW}安全警示：即将从外部 URL 下载并执行第三方脚本 [${name}]${RESET}"
     echo -e "${BLUE}来源:${RESET} ${url}"
-    confirm_action "生产环境不建议直接运行未审计的远程脚本，确认继续下载并预览吗？" || return 0
+    confirm_action "确认下载并直接运行 [${name}] 吗？" || return 0
 
     local tmp_sc
     tmp_sc=$(mktemp)
     if curl -fsSL --connect-timeout 8 --max-time 25 "$url" -o "$tmp_sc" 2>/dev/null && [[ -s "$tmp_sc" ]]; then
         echo -e "${BLUE}SHA256:${RESET} $(sha256sum "$tmp_sc" | awk '{print $1}')"
-        if confirm_action "下载完成，确认立即执行 [${name}] 吗？"; then
-            audit_log "REMOTE_TEST_RUN" "name=${name} url=${url}"
-            bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}"
-            rm -f "$tmp_sc"
-            pause_return
-            return 0
-        fi
-        rm -f "$tmp_sc"
-        return 0
+        audit_log "REMOTE_TEST_RUN" "name=${name} url=${url}"
+        bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}"
     else
         echo -e "${RED}下载 ${name} 失败，请检查网络。${RESET}"
     fi
