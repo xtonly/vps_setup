@@ -2384,9 +2384,19 @@ run_remote_audit_script() {
     local -a extra_args=("$@")
 
     clear
-    echo -e "${YELLOW}安全警示：即将从外部 URL 下载并执行第三方脚本 [${name}]${RESET}"
+    echo -e "${CYAN}--> 即将下载并运行测试脚本 [${name}]${RESET}"
     echo -e "${BLUE}来源:${RESET} ${url}"
-    confirm_action "确认下载并直接运行 [${name}] 吗？" || return 0
+    local sec cancel_key=""
+    for sec in 3 2 1; do
+        printf '\r\033[K%b' "${YELLOW}${sec} 秒后自动开始测试 (按任意键中止并返回)...${RESET}"
+        if IFS= read -t 1 -n 1 -s -r cancel_key; then
+            echo ""
+            echo -e "${YELLOW}已手动中止测试，正在返回...${RESET}"
+            sleep 0.5
+            return 0
+        fi
+    done
+    echo -e "\n${GREEN}--> 开始下载并执行 [${name}]...${RESET}"
 
     local tmp_sc
     tmp_sc=$(mktemp)
