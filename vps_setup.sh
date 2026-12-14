@@ -2398,16 +2398,27 @@ run_remote_audit_script() {
     done
     echo -e "\n${GREEN}--> 开始下载并执行 [${name}]...${RESET}"
 
-    local tmp_sc
+    local tmp_sc wrap_dir real_jq=""
     tmp_sc=$(mktemp)
+    wrap_dir=$(mktemp -d)
+    trap 'rm -rf "$tmp_sc" "$wrap_dir"' INT TERM HUP EXIT
     if curl -fsSL --connect-timeout 8 --max-time 25 "$url" -o "$tmp_sc" 2>/dev/null && [[ -s "$tmp_sc" ]]; then
         echo -e "${BLUE}SHA256:${RESET} $(sha256sum "$tmp_sc" | awk '{print $1}')"
         audit_log "REMOTE_TEST_RUN" "name=${name} url=${url}"
-        bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}"
+        real_jq=$(command -v jq 2>/dev/null || true)
+        if [[ -n "$real_jq" ]]; then
+            {
+                echo '#!/usr/bin/env bash'
+                printf 'exec %q "$@" 2>/dev/null\n' "$real_jq"
+            } > "${wrap_dir}/jq"
+            chmod 755 "${wrap_dir}/jq"
+        fi
+        PATH="${wrap_dir}:${PATH}" bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}"
     else
         echo -e "${RED}下载 ${name} 失败，请检查网络。${RESET}"
     fi
-    rm -f "$tmp_sc"
+    rm -rf "$tmp_sc" "$wrap_dir"
+    trap - INT TERM HUP EXIT
     pause_return
 }
 
