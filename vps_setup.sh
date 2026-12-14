@@ -1060,6 +1060,47 @@ resolve_meta_kernel_version() {
     fi
 }
 
+resolve_candidate_kernel_version() {
+    local meta_pkg="$1"
+    local pinned_ver="${2:-}"
+    local target_release="${3:-}"
+    local cand_ver="" real_pkg="" mid_pkg=""
+
+    if [[ -n "$pinned_ver" ]]; then
+        cand_ver="$pinned_ver"
+    elif [[ -n "$target_release" ]]; then
+        cand_ver=$(LC_ALL=C apt-cache madison "$meta_pkg" 2>/dev/null | grep "$target_release" | head -n 1 | awk '{print $3}' || true)
+    else
+        cand_ver=$(LC_ALL=C apt-cache policy "$meta_pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+        [[ "$cand_ver" == "(none)" ]] && cand_ver=""
+    fi
+
+    local pkg_spec="${meta_pkg}${cand_ver:+=${cand_ver}}"
+    real_pkg=$(LC_ALL=C apt-cache depends "$pkg_spec" 2>/dev/null | awk '/Depends:/ && /linux-image-[0-9]/ {print $2; exit}' || true)
+    if [[ -z "$real_pkg" ]]; then
+        mid_pkg=$(LC_ALL=C apt-cache depends "$pkg_spec" 2>/dev/null | awk '/Depends:/ && /linux-image-[a-zA-Z0-9._-]+/ {print $2; exit}' || true)
+        if [[ -n "$mid_pkg" ]]; then
+            real_pkg=$(LC_ALL=C apt-cache depends "$mid_pkg" 2>/dev/null | awk '/Depends:/ && /linux-image-[0-9]/ {print $2; exit}' || true)
+        fi
+    fi
+
+    if [[ -n "$real_pkg" ]]; then
+        echo "${real_pkg#linux-image-}" | sed 's/-unsigned$//'
+    fi
+}
+
+is_kernel_installed() {
+    local kver="${1:-}"
+    [[ -n "$kver" && -f "/boot/vmlinuz-${kver}" ]] || return 1
+    if dpkg-query -W -f='${Status}' "linux-image-${kver}" 2>/dev/null | grep -q "install ok installed"; then
+        return 0
+    fi
+    if dpkg-query -W -f='${Status}' "linux-image-unsigned-${kver}" 2>/dev/null | grep -q "install ok installed"; then
+        return 0
+    fi
+    return 1
+}
+
 force_boot_target_kernel() {
     local target_k="${1:-}"
     if [[ -z "$target_k" ]]; then
@@ -1193,56 +1234,90 @@ manage_kernel() {
 
         local target_kernel_ver=""
         local install_ok=0
+        local target_meta_pkg="" pinned_ver="" target_release="" cand_kver=""
 
         case "$kernel_choice" in
-            1)
-                confirm_action "确认更新/安装稳定版内核吗？" || continue
-                apt-get update -y
-                if [[ "$OS_ID" == "debian" ]]; then
-                    local EXACT_STABLE_VER
-                    EXACT_STABLE_VER=$(LC_ALL=C apt-cache madison "${DEBIAN_STABLE_PKG}" | grep -v "backports" | head -n 1 | awk '{print $3}')
-                    if [[ -n "$EXACT_STABLE_VER" ]]; then
-                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y --reinstall --allow-downgrades "${DEBIAN_STABLE_PKG}=${EXACT_STABLE_VER}"; then
-                            target_kernel_ver=$(resolve_meta_kernel_version "${DEBIAN_STABLE_PKG}" "${EXACT_STABLE_VER}")
-                            install_ok=1
-                        fi
-                    elif LC_ALL=C apt-get "${APT_OPTS[@]}" install -y --reinstall "${DEBIAN_STABLE_PKG}"; then
-                        target_kernel_ver=$(resolve_meta_kernel_version "${DEBIAN_STABLE_PKG}" "")
-                        install_ok=1
+            1|2)
+                echo -e "${YELLOW}--> 正在刷新软件源并检测目标内核版本...${RESET}"
+                apt-get update -y >/dev/null 2>&1 || apt-get update -y
+
+                if [[ "$kernel_choice" == "1" ]]; then
+                    if [[ "$OS_ID" == "debian" ]]; then
+                        target_meta_pkg="${DEBIAN_STABLE_PKG}"
+                        pinned_ver=$(LC_ALL=C apt-cache madison "${DEBIAN_STABLE_PKG}" | grep -v "backports" | head -n 1 | awk '{print $3}' || true)
+                    else
+                        target_meta_pkg="linux-virtual"
                     fi
                 else
-                    if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y --reinstall linux-virtual; then
-                        target_kernel_ver=$(resolve_meta_kernel_version "linux-virtual" "")
-                        install_ok=1
+                    if [[ "$OS_ID" == "debian" ]]; then
+                        target_meta_pkg="${DEBIAN_STABLE_PKG}"
+                        if [[ -f "/etc/apt/sources.list.d/${OS_CODENAME}-backports.list" ]]; then
+                            target_release="${OS_CODENAME}-backports"
+                        fi
+                    else
+                        if apt-cache show "linux-generic-hwe-${OS_VER}" >/dev/null 2>&1; then
+                            target_meta_pkg="linux-generic-hwe-${OS_VER}"
+                        else
+                            target_meta_pkg="linux-generic"
+                        fi
                     fi
                 fi
-                ;;
-            2)
-                confirm_action "确认安装最新特性内核吗？" || continue
-                apt-get update -y
-                if [[ "$OS_ID" == "debian" ]]; then
-                    if [[ -f "/etc/apt/sources.list.d/${OS_CODENAME}-backports.list" ]]; then
-                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install -t "${OS_CODENAME}-backports" "${DEBIAN_STABLE_PKG}" -y; then
-                            target_kernel_ver=$(resolve_meta_kernel_version "${DEBIAN_STABLE_PKG}" "")
+
+                cand_kver=$(resolve_candidate_kernel_version "$target_meta_pkg" "$pinned_ver" "$target_release")
+                if [[ -n "$cand_kver" ]] && is_kernel_installed "$cand_kver"; then
+                    if [[ "$(uname -r)" == "$cand_kver" ]]; then
+                        echo -e "${GREEN}目标内核 (${cand_kver}) 已安装且正在运行，默认不进行更新。${RESET}"
+                        pause_return
+                    else
+                        echo -e "${GREEN}目标内核 (${cand_kver}) 已安装在本地 (当前运行: $(uname -r))，默认不进行重复更新。${RESET}"
+                        if confirm_action "是否仅将 GRUB 引导锁定为已安装的 ${cand_kver}？"; then
+                            force_boot_target_kernel "$cand_kver"
+                            echo "${cand_kver}" > "$TARGET_KERNEL_STATE"
+                            audit_log "KERNEL_LOCK_EXISTING" "target=${cand_kver}"
+                            if confirm_danger "是否立即重启以切入内核 ${cand_kver}？"; then
+                                audit_log "SYSTEM_REBOOT" "reason=kernel_switch"
+                                reboot
+                            fi
+                        fi
+                    fi
+                    continue
+                fi
+
+                echo -e " ${BLUE}当前运行内核:${RESET} ${WHITE}$(uname -r)${RESET}"
+                echo -e " ${BLUE}目标安装内核:${RESET} ${GREEN}${cand_kver:-${target_meta_pkg}}${RESET}"
+                confirm_action "确认安装/更新目标内核吗？" || continue
+
+                if [[ "$kernel_choice" == "1" ]]; then
+                    if [[ "$OS_ID" == "debian" ]]; then
+                        if [[ -n "$pinned_ver" ]]; then
+                            if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y --allow-downgrades "${target_meta_pkg}=${pinned_ver}"; then
+                                target_kernel_ver=$(resolve_meta_kernel_version "${target_meta_pkg}" "${pinned_ver}")
+                                install_ok=1
+                            fi
+                        elif LC_ALL=C apt-get "${APT_OPTS[@]}" install -y "${target_meta_pkg}"; then
+                            target_kernel_ver=$(resolve_meta_kernel_version "${target_meta_pkg}" "")
                             install_ok=1
                         fi
                     else
-                        echo -e "${YELLOW}未配置 backports 源，将从主源安装最新内核...${RESET}"
-                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y "${DEBIAN_STABLE_PKG}"; then
-                            target_kernel_ver=$(resolve_meta_kernel_version "${DEBIAN_STABLE_PKG}" "")
+                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y "${target_meta_pkg}"; then
+                            target_kernel_ver=$(resolve_meta_kernel_version "${target_meta_pkg}" "")
                             install_ok=1
                         fi
                     fi
                 else
-                    local HWE_PKG="linux-generic-hwe-${OS_VER}"
-                    if apt-cache show "$HWE_PKG" >/dev/null 2>&1; then
-                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install "$HWE_PKG" -y; then
-                            target_kernel_ver=$(resolve_meta_kernel_version "$HWE_PKG" "")
+                    if [[ -n "$target_release" ]]; then
+                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install -t "${target_release}" "${target_meta_pkg}" -y; then
+                            target_kernel_ver=$(resolve_meta_kernel_version "${target_meta_pkg}" "")
                             install_ok=1
                         fi
-                    elif LC_ALL=C apt-get "${APT_OPTS[@]}" install linux-generic -y; then
-                        target_kernel_ver=$(resolve_meta_kernel_version "linux-generic" "")
-                        install_ok=1
+                    else
+                        if [[ "$OS_ID" == "debian" ]]; then
+                            echo -e "${YELLOW}未配置 backports 源，将从主源安装最新内核...${RESET}"
+                        fi
+                        if LC_ALL=C apt-get "${APT_OPTS[@]}" install -y "${target_meta_pkg}"; then
+                            target_kernel_ver=$(resolve_meta_kernel_version "${target_meta_pkg}" "")
+                            install_ok=1
+                        fi
                     fi
                 fi
                 ;;
@@ -1263,6 +1338,12 @@ manage_kernel() {
 
         if [[ "$install_ok" -ne 1 ]]; then
             echo -e "${RED}内核安装失败，已中止 GRUB 锁定！${RESET}"
+            pause_return
+            continue
+        fi
+
+        if [[ -n "$target_kernel_ver" && "$target_kernel_ver" == "$(uname -r)" ]]; then
+            echo -e "\n${GREEN}目标内核 (${target_kernel_ver}) 已为当前运行内核，无需重启。${RESET}"
             pause_return
             continue
         fi
