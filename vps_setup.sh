@@ -2050,15 +2050,15 @@ manage_fail2ban() {
         clear
         local f2b_status
         if systemctl is-active fail2ban >/dev/null 2>&1; then f2b_status="${GREEN}运行中${RESET}"; else f2b_status="${RED}未安装/未启用${RESET}"; fi
-        echo -e "${CYAN}==================== Fail2Ban 防爆破 ====================${RESET}"
+        echo -e "${CYAN}======================= Fail2Ban 防爆破 =======================${RESET}"
         echo -e " ${BLUE}状态:${RESET} $f2b_status"
-        echo -e "${MAGENTA}---------------------------------------------------------${RESET}"
+        echo -e "${MAGENTA}---------------------------------------------------------------${RESET}"
         echo "  1. 安装并启用 SSH 防爆破 (独立 jail.d 配置不覆盖现有规则)"
         echo "  2. 修改 SSH 防爆破参数"
         echo "  3. 解封 IP 列表"
         echo "  4. 彻底卸载 Fail2Ban (高危需确认)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}=========================================================${RESET}"
+        echo -e "${MAGENTA}===============================================================${RESET}"
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -2172,15 +2172,15 @@ manage_ssh() {
         clear
         local CURRENT_SSH_PORT
         CURRENT_SSH_PORT=$(get_current_ssh_port)
-        echo -e "${CYAN}==================== SSH 安全配置 ====================${RESET}"
+        echo -e "${CYAN}========================= SSH 安全配置 =========================${RESET}"
         echo -e " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
-        echo -e "${MAGENTA}------------------------------------------------------${RESET}"
+        echo -e "${MAGENTA}----------------------------------------------------------------${RESET}"
         echo "  1. 修改登录端口 (双端口过渡 + Banner 实测 + 人工确认关旧端口)"
         echo "  2. 生成 ED25519 密钥对 (不建议生产长期在服务端生成私钥)"
         echo "  3. 导入已有公钥 (推荐)"
         echo "  4. 彻底禁用密码登录 (带目标用户公钥与防锁死校验 + 自动回滚)"
         echo "  0. 返回上一级"
-        echo -e "${MAGENTA}======================================================${RESET}"
+        echo -e "${MAGENTA}================================================================${RESET}"
         local act=""
         read -r -p "  选择: " act
         case "$act" in
