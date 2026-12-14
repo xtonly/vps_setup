@@ -3,7 +3,7 @@ set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合管理与安全运维工具 (v7.0 生产加固版)
+# VPS 综合管理与安全运维工具 (v7.1.1 生产加固版)
 # 适用系统: Debian / Ubuntu (仅支持 dpkg/apt 系列)
 # 生产级特性:
 #   - 严禁启动即自动 apt upgrade；所有基线变更均按需显式确认
@@ -200,6 +200,36 @@ get_github_latest_tag() {
             | awk -F'/tag/' '{print $2}' | cut -d'?' -f1 | tr -d '\r\n[:space:]')
     fi
     echo "$tag"
+}
+
+# 按需检查并自动安装缺失命令对应的系统软件包 ("cmd:pkg" ...)
+ensure_pkg_deps() {
+    local -a missing_pkgs=()
+    local item cmd pkg existing
+    for item in "$@"; do
+        cmd="${item%%:*}"
+        pkg="${item#*:}"
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            local dup=0
+            for existing in "${missing_pkgs[@]+"${missing_pkgs[@]}"}"; do
+                if [[ "$existing" == "$pkg" ]]; then
+                    dup=1
+                    break
+                fi
+            done
+            [[ "$dup" -eq 0 ]] && missing_pkgs+=("$pkg")
+        fi
+    done
+    [[ ${#missing_pkgs[@]} -eq 0 ]] && return 0
+
+    echo -e "${YELLOW}--> 检测到缺少必要环境组件 (${missing_pkgs[*]})，正在自动安装...${RESET}"
+    if apt-get update -y >/dev/null 2>&1 && apt-get "${APT_OPTS[@]}" install -y "${missing_pkgs[@]}"; then
+        audit_log "AUTO_INSTALL_DEPS" "pkgs=${missing_pkgs[*]}"
+        echo -e "${GREEN}依赖环境 (${missing_pkgs[*]}) 已自动安装就绪！${RESET}"
+        return 0
+    fi
+    echo -e "${RED}依赖组件 (${missing_pkgs[*]}) 自动安装失败，请检查软件源或网络！${RESET}"
+    return 1
 }
 
 # 安全追加公钥到 authorized_keys (支持指定用户并自动修正属主权限)
@@ -2398,6 +2428,11 @@ run_remote_audit_script() {
     done
     echo -e "\n${GREEN}--> 开始下载并执行 [${name}]...${RESET}"
 
+    ensure_pkg_deps "curl:curl" "jq:jq" "wget:wget" "tar:tar" "bc:bc" || { pause_return; return 1; }
+    if [[ "$name" == "NodeQuality" || "$name" == "IPQuality" || "$name" == "NetQuality" || "$name" == "TcpQuality" ]]; then
+        ensure_pkg_deps "dig:dnsutils" || true
+    fi
+
     local tmp_sc wrap_dir real_jq=""
     tmp_sc=$(mktemp)
     wrap_dir=$(mktemp -d)
@@ -2422,32 +2457,81 @@ run_remote_audit_script() {
     pause_return
 }
 
+run_backtrace_test() {
+    clear
+    echo -e "${CYAN}--> 即将运行三网回程极速检测 [backtrace]${RESET}"
+    local sec cancel_key=""
+    for sec in 3 2 1; do
+        printf '\r\033[K%b' "${YELLOW}${sec} 秒后自动开始检测 (按任意键中止并返回)...${RESET}"
+        if IFS= read -t 1 -n 1 -s -r cancel_key; then
+            echo ""
+            echo -e "${YELLOW}已手动中止检测，正在返回...${RESET}"
+            sleep 0.5
+            return 0
+        fi
+    done
+    echo ""
+
+    if ! command -v backtrace >/dev/null 2>&1; then
+        ensure_pkg_deps "curl:curl" "tar:tar" || { pause_return; return 1; }
+        local sys_arch bt_arch="amd64" bt_tmp bt_bin=""
+        sys_arch=$(uname -m)
+        [[ "$sys_arch" == "aarch64" || "$sys_arch" == "arm64" ]] && bt_arch="arm64"
+        bt_tmp=$(mktemp -d)
+        trap 'rm -rf "$bt_tmp"' INT TERM HUP EXIT
+        echo -e "${YELLOW}--> 未检测到 backtrace，正在自动安装 (${bt_arch})...${RESET}"
+        if curl -fsSL -A "Mozilla/5.0" --connect-timeout 8 --max-time 25 \
+            "https://github.com/zhanghanyun/backtrace/releases/latest/download/backtrace-linux-${bt_arch}.tar.gz" \
+            -o "${bt_tmp}/bt.tar.gz" 2>/dev/null && tar -xzf "${bt_tmp}/bt.tar.gz" -C "$bt_tmp" 2>/dev/null; then
+            bt_bin=$(find "$bt_tmp" -maxdepth 2 -type f -name "backtrace" | head -n 1 || true)
+            [[ -n "$bt_bin" ]] && install -m 755 "$bt_bin" /usr/local/bin/backtrace
+        fi
+        rm -rf "$bt_tmp"
+        trap - INT TERM HUP EXIT
+        if ! command -v backtrace >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/zhanghanyun/backtrace/main/install.sh | sh || true
+        fi
+    fi
+
+    if command -v backtrace >/dev/null 2>&1; then
+        audit_log "BACKTRACE_RUN" "ok"
+        backtrace
+    else
+        echo -e "${RED}backtrace 安装或运行失败，请检查服务器到 GitHub 的网络！${RESET}"
+    fi
+    pause_return
+}
+
 run_network_tests() {
     while true; do
         clear
         echo -e "${CYAN}============= [6] 综合测试脚本合集 =============${RESET}"
         echo "  1. NodeQuality 综合节点测试"
-        echo "  2. IP 质量与欺诈分数查询"
-        echo "  3. 流媒体解锁测试 (含 Ins 状态)"
-        echo "  4. 流媒体解锁测试 (经典版)"
-        echo "  5. 硬盘测速与性能测试 (Aniverse)"
-        echo "  6. 综合压测: YABS"
-        echo "  7. 基础测试: Bench.sh"
-        echo "  8. TCP 质量与网络深度测试 (TcpQuality)"
+        echo "  2. IP 质量与欺诈分数查询 (IPQuality)"
+        echo "  3. 三网网络质量综合体检 (NetQuality)"
+        echo "  4. 三网回程线路极速检测 (backtrace)"
+        echo "  5. 流媒体解锁测试 (含 Ins 状态)"
+        echo "  6. 流媒体解锁测试 (经典版)"
+        echo "  7. 硬盘测速与性能测试 (Aniverse)"
+        echo "  8. 综合压测: YABS"
+        echo "  9. 基础测试: Bench.sh"
+        echo "  10. TCP 质量与网络深度测试 (TcpQuality)"
         echo "  0. 返回上一级"
         echo -e "${MAGENTA}===============================================${RESET}"
         local test_choice=""
-        read -r -p "请选择测试项 [0-8]: " test_choice
+        read -r -p "请选择测试项 [0-10]: " test_choice
 
         case "$test_choice" in
             1) run_remote_audit_script "NodeQuality" "https://run.NodeQuality.com" ;;
             2) run_remote_audit_script "IPQuality" "https://Check.Place" "-I" ;;
-            3) run_remote_audit_script "UnlockMedia" "https://check.unlock.media" ;;
-            4) run_remote_audit_script "RegionRestrictionCheck" "https://github.com/1-stream/RegionRestrictionCheck/raw/main/check.sh" ;;
-            5) run_remote_audit_script "Aniverse-A" "https://github.com/Aniverse/A/raw/i/a" ;;
-            6) run_remote_audit_script "YABS" "https://yabs.sh" ;;
-            7) run_remote_audit_script "Bench.sh" "https://bench.sh" ;;
-            8) run_remote_audit_script "TcpQuality" "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh" ;;
+            3) run_remote_audit_script "NetQuality" "https://Check.Place" "-N" ;;
+            4) run_backtrace_test ;;
+            5) run_remote_audit_script "UnlockMedia" "https://check.unlock.media" ;;
+            6) run_remote_audit_script "RegionRestrictionCheck" "https://github.com/1-stream/RegionRestrictionCheck/raw/main/check.sh" ;;
+            7) run_remote_audit_script "Aniverse-A" "https://github.com/Aniverse/A/raw/i/a" ;;
+            8) run_remote_audit_script "YABS" "https://yabs.sh" ;;
+            9) run_remote_audit_script "Bench.sh" "https://bench.sh" ;;
+            10) run_remote_audit_script "TcpQuality" "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh" ;;
             0) return ;;
             *) echo -e "${RED}无效的选择！${RESET}" && sleep 1 ;;
         esac
@@ -2535,6 +2619,21 @@ EOF
 # ==========================================
 # [3] 实用工具箱
 # ==========================================
+ensure_nexttrace() {
+    if command -v nexttrace >/dev/null 2>&1; then
+        return 0
+    fi
+    ensure_pkg_deps "curl:curl" "tar:tar" || return 1
+    echo -e "${YELLOW}--> 未检测到 nexttrace，正在自动安装...${RESET}"
+    if curl -fsSL https://nxtrace.org/nt | bash && command -v nexttrace >/dev/null 2>&1; then
+        audit_log "AUTO_INSTALL_NEXTTRACE" "ok"
+        echo -e "${GREEN}nexttrace 安装完成！${RESET}"
+        return 0
+    fi
+    echo -e "${RED}nexttrace 自动安装失败，请检查网络！${RESET}"
+    return 1
+}
+
 manage_tools() {
     while true; do
         clear
@@ -2543,7 +2642,7 @@ manage_tools() {
         echo "  2. 简易面板: Docker SpeedTest (端口 2333)"
         echo "  3. 网络测速: Speedtest (Ookla / LibreSpeed，不改全局 DNS)"
         echo "  4. 动态域名: Cloudflare DDNS (双栈支持/安全凭据分离)"
-        echo "  5. 路由追踪: nexttrace"
+        echo "  5. 路由追踪: nexttrace (一键三网 TCP/ICMP 回程)"
         echo "  6. 路由监测: mtr"
         echo "  7. 修改系统 DNS 地址"
         echo "  8. 端口检测: TCPing"
@@ -2663,6 +2762,7 @@ manage_tools() {
                 local sp_ch=""
                 read -r -p "请选择: " sp_ch
                 if [[ "$sp_ch" == "1" || "$sp_ch" == "2" ]]; then
+                    ensure_pkg_deps "curl:curl" "tar:tar" || { pause_return; continue; }
                     local sp_dir sp_interrupted=0
                     sp_dir=$(mktemp -d)
                     trap 'sp_interrupted=1; rm -rf "$sp_dir"' INT TERM HUP EXIT
@@ -2858,26 +2958,39 @@ EOF
 
             5)
                 clear
-                echo -e "${CYAN}========= NextTrace 路由追踪 =========${RESET}"
-                echo "  1. 运行追踪测试"
-                echo "  2. 彻底卸载 NextTrace"
+                echo -e "${CYAN}========= NextTrace 智能路由追踪 =========${RESET}"
+                echo "  1. 一键三网 TCP 回程追踪 (nexttrace -T --fast-trace，推荐)"
+                echo "  2. 一键三网 ICMP 回程追踪 (nexttrace --fast-trace)"
+                echo "  3. 自定义目标路由追踪 (IP / 域名)"
+                echo "  4. 彻底卸载 NextTrace"
                 echo "  0. 返回"
+                echo -e "${MAGENTA}------------------------------------------${RESET}"
                 local nt_ch=""
-                read -r -p "请选择: " nt_ch
-                if [[ "$nt_ch" == "1" ]]; then
-                    if ! command -v nexttrace >/dev/null 2>&1; then
-                        confirm_action "尚未安装 nexttrace，确认下载并运行官方安装脚本 (nxtrace.org/nt) 吗？" || { pause_return; continue; }
-                        curl -fsSL https://nxtrace.org/nt | bash
-                    fi
-                    local nt_target=""
-                    read -r -p "请输入追踪目标 (IP/域名, 默认 8.8.8.8): " nt_target
-                    [[ -z "$nt_target" ]] && nt_target="8.8.8.8"
-                    nexttrace "$nt_target"
-                elif [[ "$nt_ch" == "2" ]]; then
-                    rm -f /usr/local/bin/nexttrace
-                    echo -e "${GREEN}已卸载。${RESET}"
-                fi
-                pause_return ;;
+                read -r -p "请选择 [0-4]: " nt_ch
+                case "$nt_ch" in
+                    1)
+                        ensure_nexttrace || { pause_return; continue; }
+                        nexttrace -T --fast-trace
+                        pause_return ;;
+                    2)
+                        ensure_nexttrace || { pause_return; continue; }
+                        nexttrace --fast-trace
+                        pause_return ;;
+                    3)
+                        ensure_nexttrace || { pause_return; continue; }
+                        local nt_target=""
+                        read -r -p "请输入追踪目标 (IP/域名, 默认 8.8.8.8): " nt_target
+                        [[ -z "$nt_target" ]] && nt_target="8.8.8.8"
+                        nexttrace "$nt_target"
+                        pause_return ;;
+                    4)
+                        local nt_bin
+                        nt_bin=$(command -v nexttrace 2>/dev/null || true)
+                        rm -f ${nt_bin:+"$nt_bin"} /usr/local/bin/nexttrace /usr/bin/nexttrace
+                        echo -e "${GREEN}已卸载 NextTrace。${RESET}"
+                        pause_return ;;
+                    *) ;;
+                esac ;;
 
             6)
                 clear
@@ -2913,6 +3026,7 @@ EOF
                 read -r -p "请选择: " tcping_ch
                 if [[ "$tcping_ch" == "1" ]]; then
                     if ! command -v tcping >/dev/null 2>&1; then
+                        ensure_pkg_deps "curl:curl" "tar:tar" || { pause_return; continue; }
                         local sys_arch tcp_arch="amd64" tmp_tcp success=0
                         sys_arch=$(uname -m)
                         [[ "$sys_arch" == "aarch64" || "$sys_arch" == "arm64" ]] && tcp_arch="arm64"
@@ -3536,7 +3650,7 @@ main_menu() {
         echo -e "  ${YELLOW}3.${RESET} 实用工具箱 (测速 / DDNS / DNS / 网络探针)"
         echo -e "  ${YELLOW}4.${RESET} 综合安全防御配置 (UFW / Fail2Ban / SSH)"
         echo -e "  ${YELLOW}5.${RESET} 内核管理与安全清理 (保留回滚内核)"
-        echo -e "  ${YELLOW}6.${RESET} 综合测试脚本合集 (NQ / 解锁 / TcpQuality / YABS)"
+        echo -e "  ${YELLOW}6.${RESET} 综合测试脚本合集 (NQ / NetQuality / 回程 / 解锁 / TcpQuality)"
         echo -e "  ${YELLOW}7.${RESET} Docker 综合管理"
         echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
         echo -e "  ${WHITE}0.${RESET} 退出脚本"
