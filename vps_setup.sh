@@ -3,7 +3,7 @@ set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合管理与安全运维工具 (v7.2.0 生产加固版)
+# VPS 综合管理与安全运维工具 (v7.2.1 生产加固版)
 # 适用系统: Debian / Ubuntu (仅支持 dpkg/apt 系列)
 # 生产级特性:
 #   - 严禁启动即自动 apt upgrade；所有基线变更均按需显式确认
@@ -31,7 +31,25 @@ WHITE='\033[1;37m'
 RESET='\033[0m'
 
 # ================== 自适应 UI 排版引擎 ==================
-UI_DEFAULT_WIDTH=72
+UI_MAX_WIDTH=72
+UI_MIN_WIDTH=36
+
+ui_term_width() {
+    local cols=""
+    if command -v tput >/dev/null 2>&1; then
+        cols=$(tput cols 2>/dev/null || true)
+    fi
+    if [[ -z "$cols" || ! "$cols" =~ ^[0-9]+$ ]] && command -v stty >/dev/null 2>&1; then
+        cols=$(stty size 2>/dev/null | awk '{print $2}' || true)
+    fi
+    if [[ -z "$cols" || ! "$cols" =~ ^[0-9]+$ ]]; then
+        cols="${COLUMNS:-$UI_MAX_WIDTH}"
+    fi
+    [[ "$cols" =~ ^[0-9]+$ ]] || cols="$UI_MAX_WIDTH"
+    (( cols < UI_MIN_WIDTH )) && cols="$UI_MIN_WIDTH"
+    (( cols > UI_MAX_WIDTH )) && cols="$UI_MAX_WIDTH"
+    echo "$cols"
+}
 
 ui_display_width() {
     local text="${1:-}"
@@ -50,7 +68,10 @@ ui_display_width() {
 
 ui_line() {
     local ch="${1:-=}"
-    local width="${2:-$UI_DEFAULT_WIDTH}"
+    local term_w width
+    term_w=$(ui_term_width)
+    width="${2:-$term_w}"
+    (( width > term_w )) && width="$term_w"
     local line=""
     printf -v line '%*s' "$width" ''
     line=${line// /$ch}
@@ -59,11 +80,20 @@ ui_line() {
 
 ui_header() {
     local title="${1:-}"
-    local width="${2:-$UI_DEFAULT_WIDTH}"
-    local tw pad left right l_str="" r_str=""
+    local term_w width tw pad left right l_str="" r_str=""
+    term_w=$(ui_term_width)
+    width="${2:-$term_w}"
+    (( width > term_w )) && width="$term_w"
     tw=$(ui_display_width "$title")
     if (( tw + 6 > width )); then
-        width=$((tw + 6))
+        ui_line "=" "$width"
+        if (( width > tw )); then
+            left=$(( (width - tw) / 2 ))
+            printf -v l_str '%*s' "$left" ''
+        fi
+        echo -e "${CYAN}${l_str}${title}${RESET}"
+        ui_line "=" "$width"
+        return 0
     fi
     pad=$((width - tw - 2))
     left=$((pad / 2))
@@ -77,22 +107,23 @@ ui_header() {
 
 ui_banner() {
     local title="${1:-}"
-    local width="${2:-$UI_DEFAULT_WIDTH}"
-    local tw pad left l_str=""
+    local term_w width tw pad left l_str=""
+    term_w=$(ui_term_width)
+    width="${2:-$term_w}"
+    (( width > term_w )) && width="$term_w"
     tw=$(ui_display_width "$title")
-    if (( tw + 4 > width )); then
-        width=$((tw + 4))
+    if (( width > tw )); then
+        pad=$((width - tw))
+        left=$((pad / 2))
+        printf -v l_str '%*s' "$left" ''
     fi
-    pad=$((width - tw))
-    left=$((pad / 2))
-    printf -v l_str '%*s' "$left" ''
     ui_line "=" "$width"
     echo -e "${CYAN}${l_str}${title}${RESET}"
     ui_line "=" "$width"
 }
 
 # ================== 全局路径与状态 ==================
-SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.2.0 生产加固版)"
+SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.2.1 生产加固版)"
 if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
     _parsed_title=$(head -n 20 "${BASH_SOURCE[0]}" 2>/dev/null | awk '
         /^#[[:space:]]*={10,}/ { found = 1; next }
@@ -106,7 +137,7 @@ if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
     [[ -n "$_parsed_title" ]] && SCRIPT_TITLE="$_parsed_title"
     unset _parsed_title
 fi
-SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.2.0")
+SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.2.1")
 LOCK_FILE="/var/lock/vps-manager.lock"
 LOG_FILE="/var/log/vps-manager.log"
 TARGET_KERNEL_STATE="/root/.vps_target_kernel"
@@ -899,8 +930,8 @@ manage_ipv6() {
     while true; do
         clear
         ui_header "系统 IPv6 状态管理"
-        echo "  1. 温和禁用 IPv6 (推荐：禁用外网/默认接口，保留 lo 防服务崩溃)"
-        echo "  2. 彻底禁用 IPv6 (内核级 ipv6.disable=1，可能影响 Nginx/Java 等)"
+        echo "  1. 温和禁用 IPv6 (禁外网/默认，保留 lo 防服务异常)"
+        echo "  2. 彻底禁用 IPv6 (内核 ipv6.disable=1，慎用)"
         echo "  3. 恢复开启 IPv6 (移除禁用配置 + 自动同步 Shoes)"
         echo "  0. 返回上一级"
         ui_line "-"
@@ -960,7 +991,7 @@ menu_baseline_init() {
     while true; do
         clear
         ui_header "生产基线初始化 (按需显式操作)"
-        echo "  1. 安装基础工具依赖 (curl/wget/socat/cron/sudo/jq/bc/gnupg)"
+        echo "  1. 安装基础工具依赖 (curl/wget/socat/jq/cron/gnupg)"
         echo "  2. 预览并执行系统安全更新 (apt-get upgrade)"
         echo "  3. 配置 IPv4 优先 (/etc/gai.conf)"
         echo "  4. 安装并启用 chrony 时间同步 (自动跳过容器)"
@@ -2159,7 +2190,7 @@ manage_fail2ban() {
         ui_header "Fail2Ban 防爆破"
         echo -e " ${BLUE}状态:${RESET} $f2b_status"
         ui_line "-"
-        echo "  1. 安装并启用 SSH 防爆破 (独立 jail.d 配置不覆盖现有规则)"
+        echo "  1. 安装并启用 SSH 防爆破 (独立 jail.d，不覆写原配置)"
         echo "  2. 修改 SSH 防爆破参数"
         echo "  3. 解封 IP 列表"
         echo "  4. 彻底卸载 Fail2Ban (高危需确认)"
@@ -2281,10 +2312,10 @@ manage_ssh() {
         ui_header "SSH 安全配置"
         echo -e " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
         ui_line "-"
-        echo "  1. 修改登录端口 (双端口过渡 + Banner 实测 + 人工确认关旧端口)"
-        echo "  2. 生成 ED25519 密钥对 (不建议生产长期在服务端生成私钥)"
+        echo "  1. 修改登录端口 (双端口过渡 + Banner 握手验证)"
+        echo "  2. 生成 ED25519 密钥对 (建议本地生成后导入)"
         echo "  3. 导入已有公钥 (推荐)"
-        echo "  4. 彻底禁用密码登录 (带目标用户公钥与防锁死校验 + 自动回滚)"
+        echo "  4. 彻底禁用密码登录 (含公钥校验与自动回滚)"
         echo "  0. 返回上一级"
         ui_line "="
         local act=""
@@ -2716,7 +2747,7 @@ manage_tools() {
         ui_header "[3] 实用工具箱"
         echo "  1. 测速节点: iperf3 (自定义端口/即开即关)"
         echo "  2. 简易面板: Docker SpeedTest (端口 2333)"
-        echo "  3. 网络测速: Speedtest (Ookla / LibreSpeed，不改全局 DNS)"
+        echo "  3. 网络测速: Speedtest (Ookla / LibreSpeed)"
         echo "  4. 动态域名: Cloudflare DDNS (双栈支持/安全凭据分离)"
         echo "  5. 路由追踪: nexttrace (一键三网 TCP/ICMP 回程)"
         echo "  6. 路由监测: mtr"
@@ -3035,7 +3066,7 @@ EOF
             5)
                 clear
                 ui_header "NextTrace 智能路由追踪"
-                echo "  1. 一键三网 TCP 回程追踪 (nexttrace -T --fast-trace，推荐)"
+                echo "  1. 一键三网 TCP 回程 (nexttrace -T --fast-trace)"
                 echo "  2. 一键三网 ICMP 回程追踪 (nexttrace --fast-trace)"
                 echo "  3. 自定义目标路由追踪 (IP / 域名)"
                 echo "  4. 彻底卸载 NextTrace"
@@ -3277,7 +3308,7 @@ menu_docker_containers() {
         echo "  4. 删除容器 (需二次确认)"
         echo "  5. 进入容器 (exec bash/sh)"
         echo "  6. 查看容器日志 (logs)"
-        echo "  7. 安全更新容器 (Compose 自动滚动 / 独立容器 Digest 检查)"
+        echo "  7. 安全更新容器 (Compose 滚动 / Digest 检查)"
         echo "  0. 返回上一级"
         ui_line "="
         local c_choice="" cids=""
@@ -3389,7 +3420,7 @@ menu_docker_images() {
         docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}"
         ui_line "-"
         echo "  1. 删除指定镜像"
-        echo "  2. 清理无用镜像/停止容器/构建缓存 (安全模式：保留所有 Volume 数据卷)"
+        echo "  2. 清理无用镜像/容器/缓存 (保留全部 Volume 卷)"
         echo "  3. 清理孤立数据卷 (高危：先列清单 + 独立二次确认)"
         echo "  0. 返回上一级"
         ui_line "="
@@ -3475,7 +3506,7 @@ menu_docker_config() {
         echo "  2. 清空所有镜像加速器"
         echo "  3. 启用 Docker 内部 IPv6 支持 (严格 CIDR 校验)"
         echo "  4. 禁用 Docker 内部 IPv6 支持"
-        echo "  5. 一键开启容器日志轮转限制 (json-file max-size=50m, max-file=3)"
+        echo "  5. 开启容器日志轮转 (json-file 50m x 3)"
         echo "  0. 返回上一级"
         ui_line "="
         local conf_choice=""
@@ -3483,7 +3514,7 @@ menu_docker_config() {
 
         case "$conf_choice" in
             1)
-                echo "  1. [中国大陆] 腾讯云内网源 (https://mirror.ccs.tencentyun.com)"
+                echo "  1. [中国大陆] 腾讯云内网源 (ccs.tencentyun.com)"
                 echo "  2. [中国大陆] 道客云源 (https://docker.m.daocloud.io)"
                 echo "  3. [美欧亚太] Google GCR 源 (https://mirror.gcr.io)"
                 echo "  4. [自 定 义] 手动输入加速源 URL"
@@ -3606,7 +3637,7 @@ menu_docker_watchtower() {
         fi
 
         ui_line "-"
-        echo "  1. 部署安全版自动更新 (强制 --label-enable，仅更新标记容器)"
+        echo "  1. 部署安全自动更新 (强制 --label-enable 模式)"
         echo "  2. 删除 Watchtower"
         echo "  3. 查看 Watchtower 日志"
         echo "  0. 返回上一级"
@@ -3670,7 +3701,7 @@ menu_docker_main() {
         ui_line "-"
         echo "  1. 引擎管理: Docker 官方 APT 部署 / 安全升级 / 卸载"
         echo "  2. 容器管家: 启停 / 日志 / Compose 安全更新"
-        echo "  3. 镜像清理: 删除镜像 / 安全清理 (保数据卷) / 孤立卷清理"
+        echo "  3. 镜像清理: 删镜像 / 安全清理 / 孤立卷清理"
         echo "  4. 守护配置: 加速器 / IPv6 (CIDR 校验) / 日志轮转"
         echo "  5. 自动维护: Watchtower (--label-enable 安全模式)"
         echo "  0. 返回主菜单"
@@ -3705,9 +3736,11 @@ main_menu() {
         DISK_PCT=$(df -Ph / | awk 'NR==2 {print $5}')
         DISK_INFO="${DISK_USED} / ${DISK_TOTAL} (${DISK_PCT})"
 
-        local main_w="$UI_DEFAULT_WIDTH" title_w
-        title_w=$(ui_display_width "$SCRIPT_TITLE")
-        (( title_w + 4 > main_w )) && main_w=$((title_w + 4))
+        local main_w opt6_label="综合测试脚本合集 (NQ / 回程 / 解锁 / TCP)"
+        main_w=$(ui_term_width)
+        if (( main_w >= 68 )); then
+            opt6_label="综合测试脚本合集 (NQ / NetQuality / 回程 / 解锁 / TcpQuality)"
+        fi
 
         clear
         ui_banner "$SCRIPT_TITLE" "$main_w"
@@ -3728,7 +3761,7 @@ main_menu() {
         echo -e "  ${YELLOW}3.${RESET} 实用工具箱 (测速 / DDNS / DNS / 网络探针)"
         echo -e "  ${YELLOW}4.${RESET} 综合安全防御配置 (UFW / Fail2Ban / SSH)"
         echo -e "  ${YELLOW}5.${RESET} 内核管理与安全清理 (保留回滚内核)"
-        echo -e "  ${YELLOW}6.${RESET} 综合测试脚本合集 (NQ / NetQuality / 回程 / 解锁 / TcpQuality)"
+        echo -e "  ${YELLOW}6.${RESET} ${opt6_label}"
         echo -e "  ${YELLOW}7.${RESET} Docker 综合管理"
         echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
         echo -e "  ${WHITE}0.${RESET} 退出脚本"
