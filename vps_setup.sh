@@ -30,7 +30,21 @@ WHITE='\033[1;37m'
 RESET='\033[0m'
 
 # ================== 全局路径与状态 ==================
-SCRIPT_VERSION="7.0.1-Prod"
+SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.1.1 生产加固版)"
+if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
+    _parsed_title=$(head -n 20 "${BASH_SOURCE[0]}" 2>/dev/null | awk '
+        /^#[[:space:]]*={10,}/ { found = 1; next }
+        found && /^#[[:space:]]*[^=[:space:]]/ {
+            sub(/^#[[:space:]]*/, "")
+            sub(/[[:space:]]*$/, "")
+            print
+            exit
+        }
+    ' || true)
+    [[ -n "$_parsed_title" ]] && SCRIPT_TITLE="$_parsed_title"
+    unset _parsed_title
+fi
+SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.1.1")
 LOCK_FILE="/var/lock/vps-manager.lock"
 LOG_FILE="/var/log/vps-manager.log"
 TARGET_KERNEL_STATE="/root/.vps_target_kernel"
@@ -3631,7 +3645,7 @@ main_menu() {
 
         clear
         echo -e "${MAGENTA}=========================================================${RESET}"
-        echo -e "${CYAN}         VPS 综合管理与安全运维工具 (${SCRIPT_VERSION})         ${RESET}"
+        echo -e "${CYAN}         ${SCRIPT_TITLE}         ${RESET}"
         echo -e "${MAGENTA}=========================================================${RESET}"
         echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME} ($(detect_virt_type))${RESET}"
         echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
