@@ -30,7 +30,7 @@ WHITE='\033[1;37m'
 RESET='\033[0m'
 
 # ================== 全局路径与状态 ==================
-SCRIPT_VERSION="7.0-prod"
+SCRIPT_VERSION="7.0.1-Prod"
 LOCK_FILE="/var/lock/vps-manager.lock"
 LOG_FILE="/var/log/vps-manager.log"
 TARGET_KERNEL_STATE="/root/.vps_target_kernel"
