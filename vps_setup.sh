@@ -3,17 +3,18 @@ set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合管理与安全运维工具 (v7.1.2 生产加固版)
+# VPS 综合管理与安全运维工具 (v7.2.0 生产加固版)
 # 适用系统: Debian / Ubuntu (仅支持 dpkg/apt 系列)
 # 生产级特性:
 #   - 严禁启动即自动 apt upgrade；所有基线变更均按需显式确认
-#   - 全流程操作审计日志 (/var/log/vps-manager.log) 与 flock 并发互斥锁
+#   - 统一单键 Y 确认与关键操作二次拦截；全流程审计日志 + flock 互斥锁
 #   - UFW 移除 before.rules 无条件放行绕过，启用前扫描对外监听端口
 #   - SSH 改端口增加 sshd -T + 真实 TCP Banner 握手校验 + 手动确认后再关旧端口
-#   - 内核管理强制保留 >= 2 个内核 (当前+备用)，物理机拦截 cloud 内核
+#   - 内核管理支持同版本默认跳过、强制保留 >= 2 个内核 (当前+备用)
 #   - Docker 移除 eval/runlike 危险重建、移除默认 --volumes 清理、Watchtower 默认 label-enable
 #   - Speedtest 移除篡改全局 /etc/resolv.conf 与禁用 TLS 校验脚本
-#   - 所有第三方远程脚本增加 SHA256/源码预览与显式确认
+#   - 综合测试集成三网回程 (NetQuality/backtrace/NextTrace -T)、TcpQuality、3s 倒计时与 jq 降噪
+#   - 自适应 72 列中文居中 UI 排版引擎与自动按需依赖补齐
 # ======================================================================
 
 export DEBIAN_FRONTEND=noninteractive
@@ -91,7 +92,7 @@ ui_banner() {
 }
 
 # ================== 全局路径与状态 ==================
-SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.1.1 生产加固版)"
+SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.2.0 生产加固版)"
 if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
     _parsed_title=$(head -n 20 "${BASH_SOURCE[0]}" 2>/dev/null | awk '
         /^#[[:space:]]*={10,}/ { found = 1; next }
@@ -105,7 +106,7 @@ if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
     [[ -n "$_parsed_title" ]] && SCRIPT_TITLE="$_parsed_title"
     unset _parsed_title
 fi
-SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.1.1")
+SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.2.0")
 LOCK_FILE="/var/lock/vps-manager.lock"
 LOG_FILE="/var/log/vps-manager.log"
 TARGET_KERNEL_STATE="/root/.vps_target_kernel"
