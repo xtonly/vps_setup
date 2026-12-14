@@ -1217,7 +1217,7 @@ manage_kernel() {
 
     while true; do
         clear
-        echo -e "${CYAN}========== [5] 系统内核管理 (虚拟化: ${virt_type}) ==========${RESET}"
+        echo -e "${CYAN}=========== [5] 系统内核管理 (虚拟化: ${virt_type}) ===========${RESET}"
         if [[ "$OS_ID" == "debian" ]]; then
             echo "  1. 安装 稳定版内核 (${DEBIAN_STABLE_PKG})"
             echo "  2. 安装 Backports 最新内核 (${DEBIAN_STABLE_PKG})"
