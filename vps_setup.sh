@@ -3,18 +3,19 @@ set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# VPS 综合管理与安全运维工具 (v7.2.1 生产加固版)
+# VPS 综合管理与安全运维工具 (v7.3.1 生产加固版)
 # 适用系统: Debian / Ubuntu (仅支持 dpkg/apt 系列)
 # 生产级特性:
 #   - 严禁启动即自动 apt upgrade；所有基线变更均按需显式确认
 #   - 统一单键 Y 确认与关键操作二次拦截；全流程审计日志 + flock 互斥锁
-#   - UFW 移除 before.rules 无条件放行绕过，启用前扫描对外监听端口
-#   - SSH 改端口增加 sshd -T + 真实 TCP Banner 握手校验 + 手动确认后再关旧端口
+#   - 0-fork 纯 Bash 响应式 UI 引擎 + 并发网络探测 + 10分钟缓存秒开
+#   - UFW 移除 before.rules 无条件放行绕过，启用前扫描端口并校验 CIDR 防自锁
+#   - SSH 改端口增加 sshd -T + 多栈真实 TCP Banner 握手校验 + 手动确认后再关旧端口
 #   - 内核管理支持同版本默认跳过、强制保留 >= 2 个内核 (当前+备用)
 #   - Docker 移除 eval/runlike 危险重建、移除默认 --volumes 清理、Watchtower 默认 label-enable
 #   - Speedtest 移除篡改全局 /etc/resolv.conf 与禁用 TLS 校验脚本
 #   - 综合测试集成三网回程 (NetQuality/backtrace/NextTrace -T)、TcpQuality、3s 倒计时与 jq 降噪
-#   - 自适应 72 列中文居中 UI 排版引擎与自动按需依赖补齐
+#   - 全局 atomic_replace_file 权限保护 + 按需自动依赖补齐
 # ======================================================================
 
 export DEBIAN_FRONTEND=noninteractive
@@ -30,11 +31,20 @@ CYAN='\033[1;36m'
 WHITE='\033[1;37m'
 RESET='\033[0m'
 
-# ================== 自适应 UI 排版引擎 ==================
+# ================== 自适应 UI 排版引擎 (0-fork 纯 Bash) ==================
 UI_MAX_WIDTH=72
 UI_MIN_WIDTH=36
+UI_TERM_W=72
+UI_W=0
 
-ui_term_width() {
+UI_UTF8_LOCALE="C.UTF-8"
+if command -v locale >/dev/null 2>&1; then
+    _detected_utf8=$(locale -a 2>/dev/null | grep -iE '^(C|en_US)\.utf-?8$' | head -n 1 || true)
+    [[ -n "$_detected_utf8" ]] && UI_UTF8_LOCALE="$_detected_utf8"
+    unset _detected_utf8
+fi
+
+ui_refresh_term_width() {
     local cols=""
     if command -v tput >/dev/null 2>&1; then
         cols=$(tput cols 2>/dev/null || true)
@@ -48,30 +58,42 @@ ui_term_width() {
     [[ "$cols" =~ ^[0-9]+$ ]] || cols="$UI_MAX_WIDTH"
     (( cols < UI_MIN_WIDTH )) && cols="$UI_MIN_WIDTH"
     (( cols > UI_MAX_WIDTH )) && cols="$UI_MAX_WIDTH"
-    echo "$cols"
+    UI_TERM_W="$cols"
+}
+
+ui_term_width() {
+    echo "$UI_TERM_W"
+}
+
+ui_calc_width() {
+    local text="${1:-}"
+    local old_lc="${LC_ALL:-}"
+    local chars bytes
+    LC_ALL="$UI_UTF8_LOCALE"
+    chars=${#text}
+    LC_ALL=C
+    bytes=${#text}
+    if [[ -n "$old_lc" ]]; then
+        LC_ALL="$old_lc"
+    else
+        unset LC_ALL 2>/dev/null || true
+    fi
+    if (( bytes > chars )); then
+        UI_W=$(( chars + (bytes - chars) / 2 ))
+    else
+        UI_W="$chars"
+    fi
 }
 
 ui_display_width() {
-    local text="${1:-}"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import sys, unicodedata; print(sum(2 if unicodedata.east_asian_width(c) in ("F","W") else 1 for c in sys.argv[1]))' "$text" 2>/dev/null && return 0
-    fi
-    local chars bytes
-    chars=$(LC_ALL=C.UTF-8 bash -c 'printf "%s" "$1" | { read -r s || true; printf "%d" "${#s}"; }' _ "$text" 2>/dev/null || printf '%d' "${#text}")
-    bytes=$(LC_ALL=C bash -c 'printf "%s" "$1" | wc -c' _ "$text" 2>/dev/null || printf '%d' "${#text}")
-    if (( bytes > chars )); then
-        echo $(( chars + (bytes - chars) / 2 ))
-    else
-        echo "$chars"
-    fi
+    ui_calc_width "${1:-}"
+    echo "$UI_W"
 }
 
 ui_line() {
     local ch="${1:-=}"
-    local term_w width
-    term_w=$(ui_term_width)
-    width="${2:-$term_w}"
-    (( width > term_w )) && width="$term_w"
+    local width="${2:-$UI_TERM_W}"
+    (( width > UI_TERM_W )) && width="$UI_TERM_W"
     local line=""
     printf -v line '%*s' "$width" ''
     line=${line// /$ch}
@@ -80,11 +102,10 @@ ui_line() {
 
 ui_header() {
     local title="${1:-}"
-    local term_w width tw pad left right l_str="" r_str=""
-    term_w=$(ui_term_width)
-    width="${2:-$term_w}"
-    (( width > term_w )) && width="$term_w"
-    tw=$(ui_display_width "$title")
+    local width="${2:-$UI_TERM_W}"
+    (( width > UI_TERM_W )) && width="$UI_TERM_W"
+    ui_calc_width "$title"
+    local tw="$UI_W" pad left right l_str="" r_str=""
     if (( tw + 6 > width )); then
         ui_line "=" "$width"
         if (( width > tw )); then
@@ -107,11 +128,10 @@ ui_header() {
 
 ui_banner() {
     local title="${1:-}"
-    local term_w width tw pad left l_str=""
-    term_w=$(ui_term_width)
-    width="${2:-$term_w}"
-    (( width > term_w )) && width="$term_w"
-    tw=$(ui_display_width "$title")
+    local width="${2:-$UI_TERM_W}"
+    (( width > UI_TERM_W )) && width="$UI_TERM_W"
+    ui_calc_width "$title"
+    local tw="$UI_W" pad left l_str=""
     if (( width > tw )); then
         pad=$((width - tw))
         left=$((pad / 2))
@@ -123,7 +143,7 @@ ui_banner() {
 }
 
 # ================== 全局路径与状态 ==================
-SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.2.1 生产加固版)"
+SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.3.1 生产加固版)"
 if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
     _parsed_title=$(head -n 20 "${BASH_SOURCE[0]}" 2>/dev/null | awk '
         /^#[[:space:]]*={10,}/ { found = 1; next }
@@ -137,9 +157,11 @@ if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
     [[ -n "$_parsed_title" ]] && SCRIPT_TITLE="$_parsed_title"
     unset _parsed_title
 fi
-SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.2.1")
+SCRIPT_VERSION=$(printf '%s' "$SCRIPT_TITLE" | grep -oE 'v?[0-9]+(\.[0-9]+)+' | head -n 1 || echo "7.3.1")
 LOCK_FILE="/var/lock/vps-manager.lock"
 LOG_FILE="/var/log/vps-manager.log"
+NET_CACHE_FILE="/run/vps-manager-net.cache"
+NET_CACHE_TTL=600
 TARGET_KERNEL_STATE="/root/.vps_target_kernel"
 
 CADDYFILE="/etc/caddy/Caddyfile"
@@ -245,20 +267,60 @@ is_valid_ipv4() {
     return 0
 }
 
+# 原子替换目标文件并保留原文件权限与属主
+atomic_replace_file() {
+    local tmp_file="$1"
+    local target_file="$2"
+    local default_mode="${3:-644}"
+    if [[ -e "$target_file" ]]; then
+        chmod --reference="$target_file" "$tmp_file" 2>/dev/null || chmod "$default_mode" "$tmp_file" 2>/dev/null || true
+        chown --reference="$target_file" "$tmp_file" 2>/dev/null || true
+    else
+        chmod "$default_mode" "$tmp_file" 2>/dev/null || true
+    fi
+    if ! mv -f "$tmp_file" "$target_file"; then
+        rm -f "$tmp_file"
+        return 1
+    fi
+    return 0
+}
+
 is_valid_ip() {
     local ip="${1:-}"
     [[ -z "$ip" ]] && return 1
+    # IPv4 零开销纯 Bash 快路径
+    is_valid_ipv4 "$ip" && return 0
+    [[ "$ip" == *:* ]] || return 1
     if command -v python3 >/dev/null 2>&1; then
         python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$ip" 2>/dev/null
         return $?
     fi
-    is_valid_ipv4 "$ip" && return 0
-    # 兼容 IPv4-mapped IPv6 与标准 IPv6，拒绝 :::
     if [[ "$ip" =~ ^::ffff:([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         is_valid_ipv4 "${ip#::ffff:}" && return 0
     fi
-    [[ "$ip" == *:* && "$ip" != *:::* && "$ip" =~ ^[0-9a-fA-F:]+$ ]] && return 0
+    [[ "$ip" != *:::* && "$ip" =~ ^[0-9a-fA-F:]+$ ]] && return 0
     return 1
+}
+
+is_valid_cidr() {
+    local cidr="${1:-}"
+    [[ -z "$cidr" ]] && return 1
+    if [[ "$cidr" != */* ]]; then
+        is_valid_ip "$cidr"
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import ipaddress, sys; ipaddress.ip_network(sys.argv[1], strict=False)' "$cidr" 2>/dev/null
+        return $?
+    fi
+    local addr="${cidr%/*}"
+    local prefix="${cidr#*/}"
+    [[ "$prefix" =~ ^[0-9]{1,3}$ ]] || return 1
+    if is_valid_ipv4 "$addr"; then
+        (( prefix >= 0 && prefix <= 32 ))
+        return $?
+    fi
+    is_valid_ip "$addr" && (( prefix >= 0 && prefix <= 128 ))
 }
 
 is_valid_ipv6_cidr() {
@@ -387,6 +449,22 @@ restart_ssh_service() {
     systemctl restart sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1
 }
 
+invalidate_net_cache() {
+    rm -f "$NET_CACHE_FILE" 2>/dev/null || true
+}
+
+refresh_kernel_display() {
+    KERNEL_VER=$(uname -r)
+    TCP_CONG=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    TCP_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+    if [[ "$TCP_CONG" == "bbr" && "$TCP_QDISC" == "fq" ]]; then
+        KERNEL_EXTRA=" [BBR+FQ]"
+    else
+        KERNEL_EXTRA=""
+    fi
+    KERNEL_DISPLAY="${KERNEL_VER}${KERNEL_EXTRA}"
+}
+
 # ================== 网络探针与硬件看板 (零静默安装/快速降级) ==================
 fetch_v4() {
     if [[ "$OFFLINE_MODE" -eq 1 ]] || ! command -v curl >/dev/null 2>&1; then
@@ -395,7 +473,7 @@ fetch_v4() {
     fi
     local ip url
     for url in "https://api-ipv4.ip.sb/ip" "https://api.ipify.org" "https://ipv4.icanhazip.com"; do
-        ip=$(curl -s4fL -A "Mozilla/5.0" --connect-timeout 2 --max-time 3 "$url" 2>/dev/null | tr -d '\r\n[:space:]')
+        ip=$(curl -s4fL -A "Mozilla/5.0" --connect-timeout 1 --max-time 2 "$url" 2>/dev/null | tr -d '\r\n[:space:]')
         if is_valid_ipv4 "$ip"; then
             echo "$ip"
             return 0
@@ -416,7 +494,7 @@ fetch_v6() {
     fi
     local ip url
     for url in "https://api-ipv6.ip.sb/ip" "https://v6.ident.me" "https://ipv6.icanhazip.com"; do
-        ip=$(curl -s6fL -A "Mozilla/5.0" --connect-timeout 2 --max-time 3 "$url" 2>/dev/null | tr -d '\r\n[:space:]')
+        ip=$(curl -s6fL -A "Mozilla/5.0" --connect-timeout 1 --max-time 2 "$url" 2>/dev/null | tr -d '\r\n[:space:]')
         if [[ "$ip" == *:* ]] && is_valid_ip "$ip"; then
             echo "$ip"
             return 0
@@ -425,29 +503,67 @@ fetch_v6() {
     echo "无 IPv6"
 }
 
+fetch_geoip_info() {
+    local v4_ip="${1:-}"
+    local asn="" loc=""
+    if [[ "$OFFLINE_MODE" -eq 0 ]] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        local target_ip=""
+        local -a curl_proto=()
+        if is_valid_ipv4 "$v4_ip"; then
+            target_ip="$v4_ip"
+            curl_proto=(-4)
+        elif [[ -n "${LOCAL_IP:-}" && "${LOCAL_IP:-}" != "未分配" ]]; then
+            curl_proto=(-4)
+        fi
+
+        local geo_ipsb=""
+        if [[ -n "$target_ip" ]]; then
+            geo_ipsb=$(curl -sfL "${curl_proto[@]+"${curl_proto[@]}"}" -A "Mozilla/5.0" --connect-timeout 1 --max-time 2 "https://api.ip.sb/geoip/${target_ip}" 2>/dev/null || true)
+        else
+            geo_ipsb=$(curl -sfL "${curl_proto[@]+"${curl_proto[@]}"}" -A "Mozilla/5.0" --connect-timeout 1 --max-time 2 "https://api.ip.sb/geoip" 2>/dev/null || true)
+        fi
+
+        if [[ -n "$geo_ipsb" ]] && echo "$geo_ipsb" | jq -e '.asn' >/dev/null 2>&1; then
+            local asn_num asn_org country city
+            asn_num=$(echo "$geo_ipsb" | jq -r '.asn // empty')
+            asn_org=$(echo "$geo_ipsb" | jq -r '.asn_organization // empty')
+            country=$(echo "$geo_ipsb" | jq -r '.country // empty')
+            city=$(echo "$geo_ipsb" | jq -r '.city // empty')
+            [[ -n "$asn_num" ]] && asn="AS${asn_num}${asn_org:+ ${asn_org}}"
+            [[ -n "$country" ]] && loc="${country}${city:+ / $city}"
+        fi
+
+        if [[ -z "$asn" ]]; then
+            local info_path="${target_ip:+${target_ip}/}"
+            local ipinfo_json
+            ipinfo_json=$(curl -sfL "${curl_proto[@]+"${curl_proto[@]}"}" -A "Mozilla/5.0" --connect-timeout 1 --max-time 2 "https://ipinfo.io/${info_path}json" 2>/dev/null || true)
+            if [[ -n "$ipinfo_json" ]] && echo "$ipinfo_json" | jq empty >/dev/null 2>&1; then
+                asn=$(echo "$ipinfo_json" | jq -r '.org // empty')
+                local c_code c_city
+                c_code=$(echo "$ipinfo_json" | jq -r '.country // empty')
+                c_city=$(echo "$ipinfo_json" | jq -r '.city // empty')
+                [[ -n "$c_code" ]] && loc="${c_code}${c_city:+ / $c_city}"
+            fi
+        fi
+    elif ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+        asn="需先安装 curl/jq (菜单 1->4)"
+    fi
+
+    [[ -z "$asn" ]] && asn="Unknown ASN"
+    [[ -z "$loc" || "$loc" == " / " ]] && loc="Unknown Location"
+    if [[ ${#asn} -gt 52 ]]; then
+        asn="${asn:0:49}..."
+    fi
+    printf '%s\t%s\n' "$asn" "$loc"
+}
+
 load_system_info() {
+    local force_refresh="${1:-}"
     LOCAL_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K\S+' | head -n 1 || true)
     [[ -z "$LOCAL_IP" ]] && LOCAL_IP=$(ip -4 addr show scope global 2>/dev/null | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n 1 || true)
     [[ -z "$LOCAL_IP" ]] && LOCAL_IP="未分配"
 
-    PUBLIC_IPV4=$(fetch_v4)
-    PUBLIC_IPV6=$(fetch_v6)
-
-    if [[ "$LOCAL_IP" == "$PUBLIC_IPV4" && "$PUBLIC_IPV4" != "无法获取" ]]; then
-        LOCAL_IP_STR="同公网 IPv4 (网卡直通)"
-    else
-        LOCAL_IP_STR="$LOCAL_IP"
-    fi
-
-    KERNEL_VER=$(uname -r)
-    TCP_CONG=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-    TCP_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
-    if [[ "$TCP_CONG" == "bbr" && "$TCP_QDISC" == "fq" ]]; then
-        KERNEL_EXTRA=" [BBR+FQ]"
-    else
-        KERNEL_EXTRA=""
-    fi
-    KERNEL_DISPLAY="${KERNEL_VER}${KERNEL_EXTRA}"
+    refresh_kernel_display
 
     CPU_CORES=$(nproc 2>/dev/null || echo "1")
     CPU_MODEL=$(awk -F: '/model name/ {name=$2} END {print name}' /proc/cpuinfo 2>/dev/null || true)
@@ -461,53 +577,78 @@ load_system_info() {
     fi
     CPU_INFO="${CPU_CORES} Core(s) | ${CPU_MODEL}"
 
-    IP_ASN=""
-    IP_LOC=""
-    if [[ "$OFFLINE_MODE" -eq 0 ]] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-        local target_ip=""
-        local -a curl_proto=()
-        if is_valid_ipv4 "$PUBLIC_IPV4"; then
-            target_ip="$PUBLIC_IPV4"
-            curl_proto=(-4)
-        fi
-
-        local geo_ipsb=""
-        if [[ -n "$target_ip" ]]; then
-            geo_ipsb=$(curl -sfL "${curl_proto[@]+"${curl_proto[@]}"}" -A "Mozilla/5.0" --connect-timeout 2 --max-time 3 "https://api.ip.sb/geoip/${target_ip}" 2>/dev/null || true)
-        else
-            geo_ipsb=$(curl -sfL -A "Mozilla/5.0" --connect-timeout 2 --max-time 3 "https://api.ip.sb/geoip" 2>/dev/null || true)
-        fi
-
-        if [[ -n "$geo_ipsb" ]] && echo "$geo_ipsb" | jq -e '.asn' >/dev/null 2>&1; then
-            local asn_num asn_org country city
-            asn_num=$(echo "$geo_ipsb" | jq -r '.asn // empty')
-            asn_org=$(echo "$geo_ipsb" | jq -r '.asn_organization // empty')
-            country=$(echo "$geo_ipsb" | jq -r '.country // empty')
-            city=$(echo "$geo_ipsb" | jq -r '.city // empty')
-            [[ -n "$asn_num" ]] && IP_ASN="AS${asn_num}${asn_org:+ ${asn_org}}"
-            [[ -n "$country" ]] && IP_LOC="${country}${city:+ / $city}"
-        fi
-
-        if [[ -z "$IP_ASN" ]]; then
-            local info_path="${target_ip:+${target_ip}/}"
-            local ipinfo_json
-            ipinfo_json=$(curl -sfL "${curl_proto[@]+"${curl_proto[@]}"}" -A "Mozilla/5.0" --connect-timeout 2 --max-time 3 "https://ipinfo.io/${info_path}json" 2>/dev/null || true)
-            if [[ -n "$ipinfo_json" ]] && echo "$ipinfo_json" | jq empty >/dev/null 2>&1; then
-                IP_ASN=$(echo "$ipinfo_json" | jq -r '.org // empty')
-                local c_code c_city
-                c_code=$(echo "$ipinfo_json" | jq -r '.country // empty')
-                c_city=$(echo "$ipinfo_json" | jq -r '.city // empty')
-                [[ -n "$c_code" ]] && IP_LOC="${c_code}${c_city:+ / $c_city}"
-            fi
-        fi
-    elif ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-        IP_ASN="需先安装 curl/jq (菜单 1->4)"
+    # 离线模式跳过外网探测
+    if [[ "$OFFLINE_MODE" -eq 1 ]]; then
+        PUBLIC_IPV4="未探测"
+        PUBLIC_IPV6="未探测"
+        LOCAL_IP_STR="$LOCAL_IP"
+        IP_ASN="离线模式"
+        IP_LOC="离线模式"
+        return 0
     fi
 
-    [[ -z "$IP_ASN" ]] && IP_ASN="Unknown ASN"
-    [[ -z "$IP_LOC" || "$IP_LOC" == " / " ]] && IP_LOC="Unknown Location"
-    if [[ ${#IP_ASN} -gt 52 ]]; then
-        IP_ASN="${IP_ASN:0:49}..."
+    # 命中 /run 10 分钟网络缓存则秒开
+    local cache_hit=0
+    if [[ "$force_refresh" != "force" && -f "$NET_CACHE_FILE" ]]; then
+        local now_ts mtime_ts
+        now_ts=$(date +%s 2>/dev/null || echo 0)
+        mtime_ts=$(stat -c %Y "$NET_CACHE_FILE" 2>/dev/null || echo 0)
+        if (( now_ts > 0 && mtime_ts > 0 && (now_ts - mtime_ts) < NET_CACHE_TTL )); then
+            # shellcheck disable=SC1090
+            source "$NET_CACHE_FILE" 2>/dev/null && cache_hit=1
+        fi
+    fi
+
+    if [[ "$cache_hit" -eq 0 ]]; then
+        echo -e "${CYAN}--> 正在并发探测公网 IP 与节点归属地 (最多等待 4 秒)...${RESET}"
+        local probe_dir
+        probe_dir=$(mktemp -d)
+        ( fetch_v4 > "${probe_dir}/v4" ) &
+        local pid_v4=$!
+        ( fetch_v6 > "${probe_dir}/v6" ) &
+        local pid_v6=$!
+        ( fetch_geoip_info "" > "${probe_dir}/geo" ) &
+        local pid_geo=$!
+
+        # 总超时封顶 4 秒，防止残废 IPv6 或限流源拖死启动
+        local wait_ticks=0
+        while (( wait_ticks < 20 )); do
+            if ! kill -0 "$pid_v4" 2>/dev/null && ! kill -0 "$pid_v6" 2>/dev/null && ! kill -0 "$pid_geo" 2>/dev/null; then
+                break
+            fi
+            sleep 0.2
+            wait_ticks=$((wait_ticks + 1))
+        done
+        kill "$pid_v4" "$pid_v6" "$pid_geo" 2>/dev/null || true
+        wait "$pid_v4" "$pid_v6" "$pid_geo" 2>/dev/null || true
+
+        PUBLIC_IPV4=$(cat "${probe_dir}/v4" 2>/dev/null || true)
+        [[ -z "$PUBLIC_IPV4" ]] && PUBLIC_IPV4="无法获取"
+        PUBLIC_IPV6=$(cat "${probe_dir}/v6" 2>/dev/null || true)
+        [[ -z "$PUBLIC_IPV6" ]] && PUBLIC_IPV6="无 IPv6"
+        local geo_line
+        geo_line=$(cat "${probe_dir}/geo" 2>/dev/null || true)
+        IP_ASN="${geo_line%%	*}"
+        IP_LOC="${geo_line#*	}"
+        [[ -z "$IP_ASN" ]] && IP_ASN="Unknown ASN"
+        [[ -z "$IP_LOC" || "$IP_LOC" == "$IP_ASN" ]] && IP_LOC="Unknown Location"
+        rm -rf "$probe_dir"
+
+        # 仅在探测有效时写入缓存，避免失败/缺依赖结果长期污染
+        if [[ "$PUBLIC_IPV4" != "无法获取" && "$IP_ASN" != "Unknown ASN" && "$IP_ASN" != *"需先安装"* ]]; then
+            {
+                printf 'PUBLIC_IPV4=%q\n' "$PUBLIC_IPV4"
+                printf 'PUBLIC_IPV6=%q\n' "$PUBLIC_IPV6"
+                printf 'IP_ASN=%q\n' "$IP_ASN"
+                printf 'IP_LOC=%q\n' "$IP_LOC"
+            } > "$NET_CACHE_FILE" 2>/dev/null && chmod 600 "$NET_CACHE_FILE" 2>/dev/null || true
+        fi
+    fi
+
+    if [[ "$LOCAL_IP" == "$PUBLIC_IPV4" && "$PUBLIC_IPV4" != "无法获取" ]]; then
+        LOCAL_IP_STR="同公网 IPv4 (网卡直通)"
+    else
+        LOCAL_IP_STR="$LOCAL_IP"
     fi
 }
 
@@ -547,13 +688,12 @@ setup_hostname() {
         awk -v h="$new_hostname" '
             /^127\.0\.1\.1/ { print "127.0.1.1\t" h; next }
             { print }
-        ' /etc/hosts > "$tmp_hosts" && mv "$tmp_hosts" /etc/hosts
+        ' /etc/hosts > "$tmp_hosts" && atomic_replace_file "$tmp_hosts" /etc/hosts 644
     else
         cat /etc/hosts > "$tmp_hosts"
         printf '127.0.1.1\t%s\n' "$new_hostname" >> "$tmp_hosts"
-        mv "$tmp_hosts" /etc/hosts
+        atomic_replace_file "$tmp_hosts" /etc/hosts 644
     fi
-    chmod 644 /etc/hosts 2>/dev/null || true
     audit_log "HOSTNAME_SET" "old=${cur_hostname} new=${new_hostname}"
     echo -e "${GREEN}主机名已成功设置为: ${new_hostname} (已同步更新 /etc/hosts)${RESET}"
     pause_return
@@ -605,8 +745,7 @@ remove_single_swap_item() {
             if (puuid != "" && (f1 == "PARTUUID=" puuid || f1 == "/dev/disk/by-partuuid/" puuid)) next
         }
         { print }
-    ' /etc/fstab > "$tmp_fstab" && mv "$tmp_fstab" /etc/fstab
-    chmod 644 /etc/fstab 2>/dev/null || true
+    ' /etc/fstab > "$tmp_fstab" && atomic_replace_file "$tmp_fstab" /etc/fstab 644
 
     if [[ "$sw_type" == "file" || -f "$clean_path" ]] && [[ ! -b "$clean_path" ]]; then
         rm -f "$clean_path"
@@ -722,13 +861,15 @@ manage_swap() {
                     swap_target="/swapfile"
                 fi
 
+                local swap_interrupted=0
                 cleanup_swap_tmp() {
+                    swap_interrupted=1
                     if [[ -f /swapfile.new ]]; then
                         swapoff /swapfile.new 2>/dev/null || true
                         rm -f /swapfile.new
                     fi
                 }
-                trap cleanup_swap_tmp INT TERM HUP EXIT
+                trap cleanup_swap_tmp INT TERM HUP
 
                 local root_fstype create_ok=0
                 root_fstype=$(df -PT / | awk 'NR==2 {print $2}')
@@ -747,7 +888,7 @@ manage_swap() {
                         chmod 600 "$swap_target" && mkswap "$swap_target" >/dev/null && swapon "$swap_target" && create_ok=1
                 fi
 
-                if [[ "$create_ok" -eq 1 ]]; then
+                if [[ "$create_ok" -eq 1 && "$swap_interrupted" -eq 0 ]]; then
                     if [[ "$swap_target" == "/swapfile.new" ]]; then
                         local unmount_ok=1
                         for line in "${swap_lines[@]+"${swap_lines[@]}"}"; do
@@ -774,7 +915,7 @@ manage_swap() {
                             echo -e "${RED}警告：旧 Swap 卸载失败，为避免覆盖正在使用的文件，已保留 /swapfile.new 挂载状态！${RESET}"
                         fi
                     fi
-                    trap - INT TERM HUP EXIT
+                    trap - INT TERM HUP
                     if [[ -f /swapfile ]] && ! grep -qE "^/swapfile[[:space:]]" /etc/fstab; then
                         [[ -s /etc/fstab && "$(tail -c 1 /etc/fstab | wc -l)" -eq 0 ]] && echo "" >> /etc/fstab
                         echo "/swapfile none swap sw 0 0" >> /etc/fstab
@@ -784,8 +925,8 @@ manage_swap() {
                     LC_ALL=C free -h
                 else
                     cleanup_swap_tmp
-                    trap - INT TERM HUP EXIT
-                    echo -e "${RED}Swap 创建或挂载失败！${RESET}"
+                    trap - INT TERM HUP
+                    echo -e "${RED}Swap 创建被中断或挂载失败！${RESET}"
                 fi
                 pause_return
                 ;;
@@ -794,7 +935,7 @@ manage_swap() {
                     local tmp_fstab
                     tmp_fstab=$(mktemp)
                     cp -a /etc/fstab /etc/fstab.bak 2>/dev/null || true
-                    awk '/^[[:space:]]*#/ || NF < 3 {print; next} ($3=="swap" && ($1=="/swapfile" || $1=="/swap.img")) {next} {print}' /etc/fstab > "$tmp_fstab" && mv "$tmp_fstab" /etc/fstab
+                    awk '/^[[:space:]]*#/ || NF < 3 {print; next} ($3=="swap" && ($1=="/swapfile" || $1=="/swap.img")) {next} {print}' /etc/fstab > "$tmp_fstab" && atomic_replace_file "$tmp_fstab" /etc/fstab 644
                     rm -f /swapfile /swap.img
                     echo -e "${YELLOW}当前没有运行中的 Swap，已精确清理 /etc/fstab 残留挂载项。${RESET}"
                 else
@@ -919,7 +1060,7 @@ update_grub_ipv6_param() {
             next
         }
         { print }
-    ' /etc/default/grub > "$tmp_grub" && mv "$tmp_grub" /etc/default/grub
+    ' /etc/default/grub > "$tmp_grub" && atomic_replace_file "$tmp_grub" /etc/default/grub 644
     if [[ -d /etc/default/grub.d ]] && grep -rq "GRUB_CMDLINE_LINUX_DEFAULT" /etc/default/grub.d/ 2>/dev/null; then
         echo -e "${YELLOW}提示：检测到 /etc/default/grub.d/ 下存在覆盖配置，请确认其未覆盖 GRUB_CMDLINE_LINUX_DEFAULT。${RESET}"
     fi
@@ -947,6 +1088,7 @@ EOF
                 sysctl --system >/dev/null 2>&1
                 sync_shoes_ipv6_stack "disable"
                 PUBLIC_IPV6="已禁用"
+                invalidate_net_cache
                 audit_log "IPV6_DISABLE" "mode=soft"
                 echo -e "${GREEN}已通过 sysctl 温和禁用 IPv6 (保留 loopback IPv6 兼容本地服务)。${RESET}"
                 pause_return ;;
@@ -962,6 +1104,7 @@ EOF
                 echo "blacklist ipv6" > /etc/modprobe.d/blacklist-ipv6.conf
                 sync_shoes_ipv6_stack "disable"
                 PUBLIC_IPV6="已禁用"
+                invalidate_net_cache
                 audit_log "IPV6_DISABLE" "mode=hard"
                 echo -e "${GREEN}IPv6 已彻底禁用！${RESET}"
                 pause_return ;;
@@ -978,6 +1121,7 @@ EOF
                     sysctl --system >/dev/null 2>&1
                     sync_shoes_ipv6_stack "enable"
                     PUBLIC_IPV6=$(fetch_v6)
+                    invalidate_net_cache
                     echo -e "${GREEN}IPv6 已恢复开启！(当前状态: ${PUBLIC_IPV6})${RESET}"
                 fi
                 audit_log "IPV6_ENABLE" "status=ok"
@@ -1005,6 +1149,7 @@ menu_baseline_init() {
             1)
                 apt-get update -y && apt-get "${APT_OPTS[@]}" install -y curl wget socat cron sudo jq bc ca-certificates gnupg lsb-release
                 systemctl enable --now cron >/dev/null 2>&1 || true
+                invalidate_net_cache
                 audit_log "BASELINE_DEPS" "installed_base_tools"
                 echo -e "${GREEN}基础工具依赖安装完成。${RESET}"
                 pause_return ;;
@@ -1054,6 +1199,7 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
                     sysctl --system >/dev/null 2>&1 || true
+                    refresh_kernel_display
                     audit_log "BASELINE_BBR" "enabled"
                     echo -e "${GREEN}BBR + FQ 已启用并持久化！${RESET}"
                 else
@@ -1167,7 +1313,7 @@ purge_unused_kernels() {
     confirm_action "确认批量卸载以上 ${#pkgs_to_purge[@]} 个旧内核包吗？" || return 0
 
     # 标记主元包为手动安装，防止 autoremove 意外连带清除
-    apt-mark manual "linux-image-amd64" "linux-image-arm64" "linux-virtual" "linux-generic" >/dev/null 2>&1 || true
+    apt-mark manual "linux-image-amd64" "linux-image-arm64" "linux-image-cloud-amd64" "linux-image-cloud-arm64" "linux-virtual" "linux-generic" "linux-generic-hwe-${OS_VER}" >/dev/null 2>&1 || true
     apt-get "${APT_OPTS[@]}" purge -y "${pkgs_to_purge[@]}"
     update-grub 2>/dev/null || true
     audit_log "KERNEL_PURGE" "purged=${#pkgs_to_purge[@]} kept=${CURRENT_KERNEL},${backup_kernel}"
@@ -1381,7 +1527,7 @@ manage_kernel() {
                 if [[ "$kernel_choice" == "1" ]]; then
                     if [[ "$OS_ID" == "debian" ]]; then
                         target_meta_pkg="${DEBIAN_STABLE_PKG}"
-                        pinned_ver=$(LC_ALL=C apt-cache madison "${DEBIAN_STABLE_PKG}" | grep -v "backports" | head -n 1 | awk '{print $3}' || true)
+                        pinned_ver=$(LC_ALL=C apt-cache madison "${DEBIAN_STABLE_PKG}" | grep -v "backports" | awk '{print $3}' | sort -V | tail -n 1 || true)
                     else
                         target_meta_pkg="linux-virtual"
                     fi
@@ -1464,11 +1610,7 @@ manage_kernel() {
                 continue ;;
             4) purge_unused_kernels; pause_return; continue ;;
             0)
-                KERNEL_VER=$(uname -r)
-                TCP_CONG=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")
-                TCP_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "")
-                [[ "$TCP_CONG" == "bbr" && "$TCP_QDISC" == "fq" ]] && KERNEL_EXTRA=" [BBR+FQ]" || KERNEL_EXTRA=""
-                KERNEL_DISPLAY="${KERNEL_VER}${KERNEL_EXTRA}"
+                refresh_kernel_display
                 return ;;
             *) echo -e "${RED}无效选择${RESET}"; sleep 1; continue ;;
         esac
@@ -1530,6 +1672,7 @@ run_eshoes() {
             if [[ -x /root/eshoes.sh ]]; then
                 audit_log "ESHOES_RUN" "source=local"
                 /root/eshoes.sh
+                invalidate_net_cache
                 PUBLIC_IPV4=$(fetch_v4)
                 PUBLIC_IPV6=$(fetch_v6)
             else
@@ -1551,6 +1694,7 @@ run_eshoes() {
                         chmod 700 /root/eshoes.sh
                         audit_log "ESHOES_RUN" "source=github"
                         /root/eshoes.sh
+                        invalidate_net_cache
                         PUBLIC_IPV4=$(fetch_v4)
                         PUBLIC_IPV6=$(fetch_v6)
                     else
@@ -1698,7 +1842,7 @@ remove_caddy_domain_block() {
             next
         }
         { print }
-    ' "$file" > "$tmp_caddy" && mv "$tmp_caddy" "$file"
+    ' "$file" > "$tmp_caddy" && atomic_replace_file "$tmp_caddy" "$file" 644
 }
 
 manage_caddy() {
@@ -1741,8 +1885,7 @@ manage_caddy() {
             return 1
         fi
         cp -a "$CADDYFILE" "$BACKUP_CADDYFILE" 2>/dev/null || true
-        mv "$candidate_file" "$CADDYFILE"
-        chmod 644 "$CADDYFILE" 2>/dev/null || true
+        atomic_replace_file "$candidate_file" "$CADDYFILE" 644
         if systemctl is-active --quiet caddy; then
             if systemctl reload caddy >/dev/null 2>&1; then
                 return 0
@@ -1757,14 +1900,16 @@ manage_caddy() {
         return 1
     }
 
+    local caddy_ver=""
+    if check_caddy_installed; then
+        caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
+        [[ -n "$caddy_ver" ]] && caddy_ver=" (${caddy_ver})"
+    fi
+
     while true; do
         clear
         ui_header "EasyCaddy 反向代理管理"
-        local caddy_ver="" caddy_status
-        if check_caddy_installed; then
-            caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
-            [[ -n "$caddy_ver" ]] && caddy_ver=" (${caddy_ver})"
-        fi
+        local caddy_status
         caddy_status=$(systemctl is-active caddy 2>/dev/null || true)
         if [[ "$caddy_status" == "active" ]]; then
             echo -e " ${BLUE}核心组件:${RESET} ${GREEN}已安装且运行中${WHITE}${caddy_ver}${RESET}"
@@ -1811,6 +1956,8 @@ manage_caddy() {
                         fi
                     fi
                     if [[ "$cloudsmith_ok" -eq 1 ]]; then
+                        caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
+                        [[ -n "$caddy_ver" ]] && caddy_ver=" (${caddy_ver})"
                         audit_log "CADDY_INSTALL" "ok"
                         if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
                             ufw allow 80/tcp >/dev/null 2>&1 || true
@@ -1912,12 +2059,17 @@ EOF
                 fi
                 if [[ -f "/etc/apt/sources.list.d/caddy-stable.list" ]] && dpkg-query -W -f='${Status}' caddy 2>/dev/null | grep -q "install ok installed"; then
                     apt-get update -y && apt-get "${APT_OPTS[@]}" install --only-upgrade -y caddy
-                    systemctl restart caddy
-                    echo -e "${GREEN}Caddy 官方源更新完成！${RESET}"
+                    if systemctl restart caddy >/dev/null 2>&1; then
+                        echo -e "${GREEN}Caddy 官方源更新完成！${RESET}"
+                    else
+                        echo -e "${RED}Caddy 更新后重启失败，请检查 journalctl -u caddy！${RESET}"
+                    fi
                 elif install_caddy_from_github; then
                     echo -e "${GREEN}Caddy 已更新至最新版本！${RESET}"
                 fi
                 audit_log "CADDY_UPGRADE" "ok"
+                caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
+                [[ -n "$caddy_ver" ]] && caddy_ver=" (${caddy_ver})"
                 pause_return ;;
             7)
                 confirm_danger "即将卸载 Caddy 并停止所有反向代理服务！" || continue
@@ -1930,6 +2082,7 @@ EOF
                     rm -f "$CADDYFILE" "$BACKUP_CADDYFILE"
                 fi
                 systemctl daemon-reload >/dev/null 2>&1 || true
+                caddy_ver=""
                 audit_log "CADDY_UNINSTALL" "ok"
                 echo -e "${GREEN}Caddy 已卸载。${RESET}"
                 pause_return ;;
@@ -2013,7 +2166,7 @@ set_sshd_option() {
                     if (tolower(arr[1]) == lk) next
                 }
                 { print }
-            ' "$f" > "$tmp_f" && mv "$tmp_f" "$f"
+            ' "$f" > "$tmp_f" && atomic_replace_file "$tmp_f" "$f" 644
         done
 
         tmp_f=$(mktemp)
@@ -2027,7 +2180,7 @@ set_sshd_option() {
                 if (tolower(arr[1]) == lk) next
             }
             { print }
-        ' /etc/ssh/sshd_config > "$tmp_f" && mv "$tmp_f" /etc/ssh/sshd_config
+        ' /etc/ssh/sshd_config > "$tmp_f" && atomic_replace_file "$tmp_f" /etc/ssh/sshd_config 644
     else
         tmp_f=$(mktemp)
         awk -v k="$key" -v v="$val" '
@@ -2047,7 +2200,7 @@ set_sshd_option() {
             }
             { print }
             END { if (!in_match && !inserted) print k " " v }
-        ' /etc/ssh/sshd_config > "$tmp_f" && mv "$tmp_f" /etc/ssh/sshd_config
+        ' /etc/ssh/sshd_config > "$tmp_f" && atomic_replace_file "$tmp_f" /etc/ssh/sshd_config 644
     fi
 }
 
@@ -2070,26 +2223,62 @@ update_fail2ban_sshd_option() {
         }
         { print }
         END { if (in_sshd && !updated) print k " = " v }
-    ' "$jail_file" > "$tmp_jail" && mv "$tmp_jail" "$jail_file"
+    ' "$jail_file" > "$tmp_jail" && atomic_replace_file "$tmp_jail" "$jail_file" 644
 }
 
 verify_ssh_banner_local() {
     local port="$1"
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/${port} && head -n 1 <&3 | grep -q '^SSH-'" 2>/dev/null
+    local -a hosts=("127.0.0.1")
+    [[ -d /proc/sys/net/ipv6 ]] && hosts+=("::1")
+    if [[ -n "${LOCAL_IP:-}" && "${LOCAL_IP:-}" != "未分配" && "${LOCAL_IP:-}" != "127.0.0.1" ]]; then
+        hosts+=("$LOCAL_IP")
+    fi
+    local h
+    for h in "${hosts[@]}"; do
+        if [[ "$h" == *:* ]]; then
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    data = s.recv(64)
+    sys.exit(0 if data.startswith(b"SSH-") else 1)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+' "$h" "$port" 2>/dev/null && return 0
+            fi
+        else
+            if command -v timeout >/dev/null 2>&1; then
+                timeout 3 bash -c "exec 3<>\"/dev/tcp/${h}/${port}\" && head -n 1 <&3 | grep -q '^SSH-'" 2>/dev/null && return 0
+            fi
+        fi
+    done
+    ss -tln 2>/dev/null | grep -qE ":${port}[[:space:]]"
+}
+
+is_ufw_active() {
+    command -v ufw >/dev/null 2>&1 || return 1
+    if [[ -f /etc/ufw/ufw.conf ]]; then
+        grep -qi '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null
         return $?
     fi
-    ss -tln 2>/dev/null | grep -qE ":${port}[[:space:]]"
+    LC_ALL=C ufw status 2>/dev/null | grep -qi "active"
 }
 
 manage_ufw() {
     while true; do
         clear
         local ufw_status
-        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "active"; then
+        if ! command -v ufw >/dev/null 2>&1; then
+            ufw_status="${RED}未安装${RESET}"
+        elif is_ufw_active; then
             ufw_status="${GREEN}运行中${RESET}"
         else
-            ufw_status="${RED}未安装/未启用${RESET}"
+            ufw_status="${RED}未启用${RESET}"
         fi
         ui_header "UFW 防火墙管理"
         echo -e " ${BLUE}状态:${RESET} $ufw_status"
@@ -2107,7 +2296,13 @@ manage_ufw() {
             1)
                 local CURRENT_SSH_PORT ssh_cidr=""
                 CURRENT_SSH_PORT=$(get_current_ssh_port)
-                apt-get update -y && apt-get "${APT_OPTS[@]}" install -y ufw
+                if ! command -v ufw >/dev/null 2>&1; then
+                    if ! apt-get update -y || ! apt-get "${APT_OPTS[@]}" install -y ufw; then
+                        echo -e "${RED}UFW 安装失败，已中止操作！${RESET}"
+                        pause_return
+                        continue
+                    fi
+                fi
                 cleanup_legacy_ssh_before_rules
 
                 echo -e "\n${YELLOW}--> 当前系统对外监听端口扫描结果 (非 127.0.0.1 / ::1)：${RESET}"
@@ -2120,14 +2315,46 @@ manage_ufw() {
 
                 read -r -p "是否限制 SSH (${CURRENT_SSH_PORT}) 来源网段 (输入 CIDR 如 10.0.0.0/8，直接回车则对全网放行): " ssh_cidr
                 ssh_cidr=$(echo "$ssh_cidr" | tr -d '[:space:]')
+                if [[ -n "$ssh_cidr" ]]; then
+                    if ! is_valid_cidr "$ssh_cidr"; then
+                        echo -e "${RED}拦截：输入的来源网段 (${ssh_cidr}) 格式无效！已中止启用以防锁死。${RESET}"
+                        pause_return
+                        continue
+                    fi
+                    local mgr_ip=""
+                    if [[ -n "${SSH_CLIENT:-}" ]]; then
+                        mgr_ip=$(echo "${SSH_CLIENT:-}" | awk '{print $1}')
+                    elif [[ -n "${SSH_CONNECTION:-}" ]]; then
+                        mgr_ip=$(echo "${SSH_CONNECTION:-}" | awk '{print $1}')
+                    fi
+                    mgr_ip="${mgr_ip#::ffff:}"
+                    if is_valid_ip "$mgr_ip" && command -v python3 >/dev/null 2>&1; then
+                        if ! python3 -c '
+import ipaddress, sys
+ip = ipaddress.ip_address(sys.argv[1])
+net = ipaddress.ip_network(sys.argv[2], strict=False)
+sys.exit(0 if ip in net else 1)
+' "$mgr_ip" "$ssh_cidr" 2>/dev/null; then
+                            confirm_danger "高危告警：您当前管理 IP (${mgr_ip}) 不在 ${ssh_cidr} 内，启用后当前会话将被立刻踢出且无法再连！" || continue
+                        fi
+                    fi
+                fi
 
                 confirm_action "确认应用 default deny incoming 并启用 UFW 防火墙吗？" || continue
 
                 ufw default deny incoming && ufw default allow outgoing
                 if [[ -n "$ssh_cidr" ]]; then
-                    ufw allow from "$ssh_cidr" to any port "$CURRENT_SSH_PORT" proto tcp comment 'SSH-Port-Restricted'
+                    if ! ufw allow from "$ssh_cidr" to any port "$CURRENT_SSH_PORT" proto tcp comment 'SSH-Port-Restricted'; then
+                        echo -e "${RED}拦截：UFW 添加 SSH 放行规则失败，已中止启用防火墙！${RESET}"
+                        pause_return
+                        continue
+                    fi
                 else
-                    ufw allow "${CURRENT_SSH_PORT}/tcp" comment 'SSH-Port' >/dev/null 2>&1
+                    if ! ufw allow "${CURRENT_SSH_PORT}/tcp" comment 'SSH-Port' >/dev/null 2>&1; then
+                        echo -e "${RED}拦截：UFW 添加 SSH 放行规则失败，已中止启用防火墙！${RESET}"
+                        pause_return
+                        continue
+                    fi
                 fi
                 ufw allow 80/tcp comment 'HTTP' >/dev/null 2>&1
                 ufw allow 443/tcp comment 'HTTPS' >/dev/null 2>&1
@@ -2156,17 +2383,41 @@ manage_ufw() {
                 [[ -n "$pt" ]] && ufw allow "$pt" && audit_log "UFW_ALLOW" "rule=${pt}"
                 pause_return ;;
             3)
-                local pt=""
+                local pt="" cur_ssh_p
+                cur_ssh_p=$(get_current_ssh_port)
                 read -r -p "输入封禁端口或规则: " pt
-                [[ -n "$pt" ]] && ufw deny "$pt" && audit_log "UFW_DENY" "rule=${pt}"
+                pt=$(echo "$pt" | tr -d '[:space:]')
+                if [[ -z "$pt" ]]; then
+                    continue
+                elif [[ "$pt" =~ ^${cur_ssh_p}(/tcp)?$ ]]; then
+                    echo -e "${RED}高危拦截：禁止封禁当前正在使用的 SSH 端口 (${cur_ssh_p})！${RESET}"
+                else
+                    ufw deny "$pt" && audit_log "UFW_DENY" "rule=${pt}"
+                fi
                 pause_return ;;
             4)
                 ufw status numbered
-                local num=""
+                local num="" rule_line="" cur_ssh_p
+                cur_ssh_p=$(get_current_ssh_port)
                 read -r -p "输入删除编号 (直接回车取消): " num
-                if [[ "$num" =~ ^[0-9]+$ ]] && confirm_action "确认删除第 ${num} 号规则？"; then
+                [[ -z "$num" ]] && continue
+                if [[ "$num" =~ ^[1-9][0-9]*$ ]]; then
+                    rule_line=$(LC_ALL=C ufw status numbered 2>/dev/null | grep -E "^\[[[:space:]]*${num}\]" || true)
+                    if [[ -z "$rule_line" ]]; then
+                        echo -e "${RED}未找到编号为 ${num} 的规则！${RESET}"
+                        pause_return
+                        continue
+                    fi
+                    echo -e "${BLUE}待删除规则:${RESET} ${WHITE}${rule_line}${RESET}"
+                    if echo "$rule_line" | grep -qE "(^|[^0-9])${cur_ssh_p}(/tcp|[^0-9]|$)"; then
+                        confirm_danger "高危警告：该规则涉及当前 SSH 端口 (${cur_ssh_p})，误删可能导致失联！" || continue
+                    else
+                        confirm_action "确认删除以上第 ${num} 号规则？" || continue
+                    fi
                     ufw --force delete "$num"
-                    audit_log "UFW_DELETE" "num=${num}"
+                    audit_log "UFW_DELETE" "num=${num} rule=${rule_line}"
+                else
+                    echo -e "${RED}编号格式无效！${RESET}"
                 fi
                 pause_return ;;
             5)
@@ -2200,7 +2451,13 @@ manage_fail2ban() {
         read -r -p "  选择: " act
         case "$act" in
             1)
-                apt-get update -y && apt-get "${APT_OPTS[@]}" install -y fail2ban python3-systemd || apt-get "${APT_OPTS[@]}" install -y fail2ban
+                if ! command -v fail2ban-client >/dev/null 2>&1; then
+                    if ! apt-get update -y || ! { apt-get "${APT_OPTS[@]}" install -y fail2ban python3-systemd || apt-get "${APT_OPTS[@]}" install -y fail2ban; }; then
+                        echo -e "${RED}Fail2Ban 安装失败，已中止操作！${RESET}"
+                        pause_return
+                        continue
+                    fi
+                fi
                 local CURRENT_SSH_PORT f2b_backend="auto"
                 CURRENT_SSH_PORT=$(get_current_ssh_port)
                 if systemctl is-active --quiet systemd-journald 2>/dev/null && python3 -c "import systemd.journal" >/dev/null 2>&1; then
@@ -2334,18 +2591,40 @@ manage_ssh() {
                         [[ -d /etc/ssh/sshd_config.d ]] && cp -a /etc/ssh/sshd_config.d "${bak_dir}/sshd_config.d"
                         [[ -f /etc/systemd/system/ssh.socket.d/override.conf ]] && cp -a /etc/systemd/system/ssh.socket.d/override.conf "${bak_dir}/ssh_socket_override.conf"
 
-                        if command -v ufw >/dev/null 2>&1; then
-                            ufw allow "${new_port}/tcp" comment 'SSH-Port-New' >/dev/null 2>&1 || true
+                        local ufw_managed=0 new_ssh_cidr="" old_restricted=0
+                        if is_ufw_active; then
+                            if LC_ALL=C ufw status 2>/dev/null | grep -E "^${CURRENT_SSH_PORT}(/tcp)?[[:space:]]+ALLOW" | grep -qv "Anywhere"; then
+                                old_restricted=1
+                                echo -e "${YELLOW}检测到原 SSH 端口 (${CURRENT_SSH_PORT}) 在 UFW 中配置了来源网段限制！${RESET}"
+                                read -r -p "请输入新端口 ${new_port} 允许的来源 CIDR (如 10.0.0.0/8，留空则对全网放行): " new_ssh_cidr
+                                new_ssh_cidr=$(echo "$new_ssh_cidr" | tr -d '[:space:]')
+                                if [[ -n "$new_ssh_cidr" ]] && ! is_valid_cidr "$new_ssh_cidr"; then
+                                    echo -e "${RED}CIDR 格式无效，已中止修改 SSH 端口！${RESET}"
+                                    rm -rf "$bak_dir"
+                                    pause_return
+                                    continue
+                                fi
+                            fi
+                            if [[ -n "$new_ssh_cidr" ]]; then
+                                ufw allow from "$new_ssh_cidr" to any port "$new_port" proto tcp comment 'SSH-Port-New' >/dev/null 2>&1 && ufw_managed=1
+                            else
+                                if [[ "$old_restricted" -eq 1 ]]; then
+                                    if ! confirm_action "未输入网段，确认将新 SSH 端口 ${new_port} 对全网 (Anywhere) 放行吗？"; then
+                                        rm -rf "$bak_dir"
+                                        continue
+                                    fi
+                                fi
+                                ufw allow "${new_port}/tcp" comment 'SSH-Port-New' >/dev/null 2>&1 && ufw_managed=1
+                            fi
                         fi
 
                         set_sshd_option "Port" "$new_port"
                         apply_ssh_socket_port "$new_port"
 
-                        local switch_ok=0 effective_port=""
+                        local switch_ok=0
                         if restart_ssh_service; then
                             sleep 1
-                            effective_port=$(sshd -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}' || true)
-                            if [[ "$effective_port" == "$new_port" ]] && verify_ssh_banner_local "$new_port"; then
+                            if sshd -T 2>/dev/null | awk 'tolower($1)=="port"{print $2}' | grep -qx "$new_port" && verify_ssh_banner_local "$new_port"; then
                                 switch_ok=1
                             fi
                         fi
@@ -2361,11 +2640,13 @@ manage_ssh() {
                             audit_log "SSH_PORT_CHANGE" "old=${CURRENT_SSH_PORT} new=${new_port}"
                             echo -e "${GREEN}SSH 端口已切换为 ${new_port}，本地 Banner 握手验证通过！${RESET}"
                             echo -e "${YELLOW}安全护航：请立即新开一个终端测试 ssh -p ${new_port} 登录成功！${RESET}"
-                            if [[ "$new_port" != "$CURRENT_SSH_PORT" ]] && command -v ufw >/dev/null 2>&1; then
+                            if [[ "$new_port" != "$CURRENT_SSH_PORT" && "$ufw_managed" -eq 1 ]]; then
                                 if confirm_action "新终端已确认可用新端口 ${new_port} 登录，是否立即关闭旧端口 ${CURRENT_SSH_PORT} 的防火墙放行？"; then
                                     ufw delete allow "${CURRENT_SSH_PORT}/tcp" >/dev/null 2>&1 || true
                                     echo -e "${GREEN}已关闭旧端口 ${CURRENT_SSH_PORT} 的通用放行规则。${RESET}"
-                                    echo -e "${YELLOW}提示：若旧端口曾配置过「限制来源网段」规则，请运行 ufw status numbered 核对并同步清理/重设网段限制。${RESET}"
+                                    if [[ "$old_restricted" -eq 1 ]]; then
+                                        echo -e "${YELLOW}提示：旧端口存在来源网段限制规则，请运行 ufw status numbered 按编号清理旧规则。${RESET}"
+                                    fi
                                 else
                                     echo -e "${CYAN}已保留旧端口 ${CURRENT_SSH_PORT} 放行规则，稍后可手动在 UFW 菜单删除。${RESET}"
                                 fi
@@ -2382,7 +2663,13 @@ manage_ssh() {
                                 rm -f /etc/systemd/system/ssh.socket.d/override.conf
                             fi
                             restart_ssh_service >/dev/null 2>&1 || true
-                            [[ "$new_port" != "$CURRENT_SSH_PORT" ]] && command -v ufw >/dev/null 2>&1 && ufw delete allow "${new_port}/tcp" >/dev/null 2>&1 || true
+                            if [[ "$new_port" != "$CURRENT_SSH_PORT" && "$ufw_managed" -eq 1 ]]; then
+                                if [[ -n "$new_ssh_cidr" ]]; then
+                                    ufw delete allow from "$new_ssh_cidr" to any port "$new_port" proto tcp >/dev/null 2>&1 || true
+                                else
+                                    ufw delete allow "${new_port}/tcp" >/dev/null 2>&1 || true
+                                fi
+                            fi
                         fi
                         rm -rf "$bak_dir"
                     fi
@@ -2543,7 +2830,6 @@ run_remote_audit_script() {
     local tmp_sc wrap_dir real_jq=""
     tmp_sc=$(mktemp)
     wrap_dir=$(mktemp -d)
-    trap 'rm -rf "$tmp_sc" "$wrap_dir"' INT TERM HUP EXIT
     if curl -fsSL --connect-timeout 8 --max-time 25 "$url" -o "$tmp_sc" 2>/dev/null && [[ -s "$tmp_sc" ]]; then
         echo -e "${BLUE}SHA256:${RESET} $(sha256sum "$tmp_sc" | awk '{print $1}')"
         audit_log "REMOTE_TEST_RUN" "name=${name} url=${url}"
@@ -2555,12 +2841,13 @@ run_remote_audit_script() {
             } > "${wrap_dir}/jq"
             chmod 755 "${wrap_dir}/jq"
         fi
-        PATH="${wrap_dir}:${PATH}" bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}"
+        trap '' INT
+        ( trap - INT; PATH="${wrap_dir}:${PATH}" exec bash "$tmp_sc" "${extra_args[@]+"${extra_args[@]}"}" )
+        trap - INT
     else
         echo -e "${RED}下载 ${name} 失败，请检查网络。${RESET}"
     fi
     rm -rf "$tmp_sc" "$wrap_dir"
-    trap - INT TERM HUP EXIT
     pause_return
 }
 
@@ -2585,7 +2872,6 @@ run_backtrace_test() {
         sys_arch=$(uname -m)
         [[ "$sys_arch" == "aarch64" || "$sys_arch" == "arm64" ]] && bt_arch="arm64"
         bt_tmp=$(mktemp -d)
-        trap 'rm -rf "$bt_tmp"' INT TERM HUP EXIT
         echo -e "${YELLOW}--> 未检测到 backtrace，正在自动安装 (${bt_arch})...${RESET}"
         if curl -fsSL -A "Mozilla/5.0" --connect-timeout 8 --max-time 25 \
             "https://github.com/zhanghanyun/backtrace/releases/latest/download/backtrace-linux-${bt_arch}.tar.gz" \
@@ -2594,15 +2880,21 @@ run_backtrace_test() {
             [[ -n "$bt_bin" ]] && install -m 755 "$bt_bin" /usr/local/bin/backtrace
         fi
         rm -rf "$bt_tmp"
-        trap - INT TERM HUP EXIT
         if ! command -v backtrace >/dev/null 2>&1; then
-            curl -fsSL https://raw.githubusercontent.com/zhanghanyun/backtrace/main/install.sh | sh || true
+            local tmp_bt_sh
+            tmp_bt_sh=$(mktemp)
+            if curl -fsSL --connect-timeout 8 --max-time 20 "https://raw.githubusercontent.com/zhanghanyun/backtrace/main/install.sh" -o "$tmp_bt_sh" 2>/dev/null && [[ -s "$tmp_bt_sh" ]]; then
+                sh "$tmp_bt_sh" || true
+            fi
+            rm -f "$tmp_bt_sh"
         fi
     fi
 
     if command -v backtrace >/dev/null 2>&1; then
         audit_log "BACKTRACE_RUN" "ok"
-        backtrace
+        trap '' INT
+        ( trap - INT; exec backtrace )
+        trap - INT
     else
         echo -e "${RED}backtrace 安装或运行失败，请检查服务器到 GitHub 的网络！${RESET}"
     fi
@@ -2704,18 +2996,20 @@ set_dns() {
 [Resolve]
 DNS=${dns1}${dns2:+ ${dns2}}
 EOF
-        systemctl restart systemd-resolved
-        audit_log "DNS_SET" "mode=systemd-resolved dns=${dns1},${dns2}"
-        echo -e "${GREEN}已通过 systemd-resolved drop-in 更新 DNS，未破坏 /etc/resolv.conf 软链接！${RESET}"
-        resolvectl status 2>/dev/null | head -n 15 || true
+        if systemctl restart systemd-resolved >/dev/null 2>&1; then
+            audit_log "DNS_SET" "mode=systemd-resolved dns=${dns1},${dns2}"
+            echo -e "${GREEN}已通过 systemd-resolved drop-in 更新 DNS，未破坏 /etc/resolv.conf 软链接！${RESET}"
+            resolvectl status 2>/dev/null | head -n 15 || true
+        else
+            echo -e "${RED}systemd-resolved 重启失败，请运行 journalctl -u systemd-resolved 检查！${RESET}"
+        fi
     else
         [[ ! -f /etc/resolv.conf.vps_bak ]] && cp -a /etc/resolv.conf /etc/resolv.conf.vps_bak 2>/dev/null || true
         local tmp_res
         tmp_res=$(mktemp)
         printf 'nameserver %s\n' "$dns1" > "$tmp_res"
         [[ -n "$dns2" ]] && printf 'nameserver %s\n' "$dns2" >> "$tmp_res"
-        mv "$tmp_res" /etc/resolv.conf
-        chmod 644 /etc/resolv.conf 2>/dev/null || true
+        atomic_replace_file "$tmp_res" /etc/resolv.conf 644
         audit_log "DNS_SET" "mode=resolv.conf dns=${dns1},${dns2}"
         echo -e "${GREEN}DNS 配置已更新！${RESET}"
         cat /etc/resolv.conf
@@ -2732,7 +3026,13 @@ ensure_nexttrace() {
     fi
     ensure_pkg_deps "curl:curl" "tar:tar" || return 1
     echo -e "${YELLOW}--> 未检测到 nexttrace，正在自动安装...${RESET}"
-    if curl -fsSL https://nxtrace.org/nt | bash && command -v nexttrace >/dev/null 2>&1; then
+    local tmp_nt
+    tmp_nt=$(mktemp)
+    if curl -fsSL --connect-timeout 8 --max-time 25 https://nxtrace.org/nt -o "$tmp_nt" 2>/dev/null && [[ -s "$tmp_nt" ]]; then
+        bash "$tmp_nt" || true
+    fi
+    rm -f "$tmp_nt"
+    if command -v nexttrace >/dev/null 2>&1; then
         audit_log "AUTO_INSTALL_NEXTTRACE" "ok"
         echo -e "${GREEN}nexttrace 安装完成！${RESET}"
         return 0
@@ -2826,9 +3126,12 @@ manage_tools() {
                     trap - INT TERM HUP EXIT
                     echo -e "\n${GREEN}iperf3 已停止，临时防火墙规则已精准回收。${RESET}"
                 elif [[ "$ip_ch" == "2" ]]; then
+                    confirm_action "确认彻底卸载 iperf3 吗？" || continue
                     pkill iperf3 >/dev/null 2>&1 || true
-                    apt-get -y purge iperf3 && apt-get -y autoremove
+                    apt-get -y purge iperf3
                     echo -e "${GREEN}已卸载 iperf3。${RESET}"
+                else
+                    continue
                 fi
                 pause_return ;;
 
@@ -2872,7 +3175,6 @@ manage_tools() {
                     ensure_pkg_deps "curl:curl" "tar:tar" || { pause_return; continue; }
                     local sp_dir sp_interrupted=0
                     sp_dir=$(mktemp -d)
-                    trap 'sp_interrupted=1; rm -rf "$sp_dir"' INT TERM HUP EXIT
 
                     local sys_arch dl_url ls_arch="amd64" ls_flag="-4"
                     sys_arch=$(uname -m)
@@ -2895,7 +3197,6 @@ manage_tools() {
                         if [[ -z "$v6_src" ]]; then
                             echo -e "${RED}未检测到可用的 IPv6 路由出口！${RESET}"
                             rm -rf "$sp_dir"
-                            trap - INT TERM HUP EXIT
                             pause_return
                             continue
                         fi
@@ -2908,7 +3209,9 @@ manage_tools() {
                     if curl -fsSL --connect-timeout 8 --max-time 25 "$dl_url" -o "${sp_dir}/st.tgz" 2>/dev/null && \
                        tar -xzf "${sp_dir}/st.tgz" -C "$sp_dir" 2>/dev/null && \
                        [[ -x "${sp_dir}/speedtest" ]]; then
-                        "${sp_dir}/speedtest" --accept-license --accept-gdpr "${ookla_bind[@]+"${ookla_bind[@]}"}" && official_ok=1
+                        trap 'sp_interrupted=1' INT
+                        ( trap - INT; exec "${sp_dir}/speedtest" --accept-license --accept-gdpr "${ookla_bind[@]+"${ookla_bind[@]}"}" ) && official_ok=1
+                        trap - INT
                     fi
 
                     if [[ "$official_ok" -eq 0 && "$sp_interrupted" -eq 0 ]]; then
@@ -2919,17 +3222,20 @@ manage_tools() {
                         local ls_url="https://github.com/librespeed/speedtest-cli/releases/download/v${ls_ver}/librespeed-cli_${ls_ver}_linux_${ls_arch}.tar.gz"
                         if curl -fsSL "$ls_url" | tar xz -C "$sp_dir" >/dev/null 2>&1 && [[ -f "${sp_dir}/librespeed-cli" ]]; then
                             chmod +x "${sp_dir}/librespeed-cli"
-                            "${sp_dir}/librespeed-cli" "$ls_flag"
+                            trap '' INT
+                            ( trap - INT; exec "${sp_dir}/librespeed-cli" "$ls_flag" )
+                            trap - INT
                         else
                             echo -e "${RED}LibreSpeed 核心拉取失败。${RESET}"
                         fi
                     fi
 
                     rm -rf "$sp_dir"
-                    trap - INT TERM HUP EXIT
                 elif [[ "$sp_ch" == "3" ]]; then
                     rm -rf /root/.vps_speedtest
                     echo -e "${GREEN}已清理。${RESET}"
+                else
+                    continue
                 fi
                 pause_return ;;
 
@@ -2990,21 +3296,35 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 IP_FILE="/var/lib/vps-manager/cf_last_${CFRECORD_TYPE}_${CFRECORD_NAME}"
-mkdir -p /var/lib/vps-manager
+LOG_DDNS="/var/log/cf-ddns.log"
+mkdir -p /var/lib/vps-manager /var/log
+
+log_ddns_err() {
+    local msg="$1"
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >> "$LOG_DDNS" 2>/dev/null || true
+    if [[ -f "$LOG_DDNS" ]] && (( $(wc -l < "$LOG_DDNS" 2>/dev/null || echo 0) > 200 )); then
+        tail -n 100 "$LOG_DDNS" > "${LOG_DDNS}.tmp" && mv -f "${LOG_DDNS}.tmp" "$LOG_DDNS"
+    fi
+}
+
 WAN_IP=""
 if [[ "$CFRECORD_TYPE" == "AAAA" ]]; then
     for url in "https://api-ipv6.ip.sb/ip" "https://v6.ident.me" "https://ipv6.icanhazip.com"; do
-        ip=$(curl -s6fL -A "Mozilla/5.0" -m 5 "$url" 2>/dev/null | tr -d '\r\n ')
+        ip=$(curl -s6fL -A "Mozilla/5.0" --connect-timeout 5 -m 8 "$url" 2>/dev/null | tr -d '\r\n ')
         if [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then WAN_IP="$ip"; break; fi
     done
 else
     for url in "https://api-ipv4.ip.sb/ip" "https://api.ipify.org" "https://ipv4.icanhazip.com"; do
-        ip=$(curl -s4fL -A "Mozilla/5.0" -m 5 "$url" 2>/dev/null | tr -d '\r\n ')
+        ip=$(curl -s4fL -A "Mozilla/5.0" --connect-timeout 5 -m 8 "$url" 2>/dev/null | tr -d '\r\n ')
         if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then WAN_IP="$ip"; break; fi
     done
 fi
 
-[[ -n "$WAN_IP" ]] || { echo "[错误] 无法获取公网 IP ($CFRECORD_TYPE)"; exit 1; }
+if [[ -z "$WAN_IP" ]]; then
+    echo "[错误] 无法获取公网 IP ($CFRECORD_TYPE)"
+    log_ddns_err "无法获取公网 IP (${CFRECORD_TYPE})"
+    exit 1
+fi
 
 if [[ "${1:-}" != "-f" && -f "$IP_FILE" ]] && [[ "$WAN_IP" == "$(cat "$IP_FILE" 2>/dev/null)" ]]; then
     echo "[跳过] IP 未变动 ($WAN_IP)"
@@ -3017,28 +3337,36 @@ else
     AUTH_HEADERS=(-H "Authorization: Bearer $CFKEY")
 fi
 
-ZONE_RESP=$(curl -s -m 10 -X GET "https://api.cloudflare.com/client/v4/zones?name=${CFZONE_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
-ZONE_ID=$(echo "$ZONE_RESP" | jq -r '.result[0].id // empty' 2>/dev/null)
-[[ -n "$ZONE_ID" ]] || { echo "[错误] 获取 Zone ID 失败"; exit 1; }
+ZONE_RESP=$(curl -s --connect-timeout 5 -m 10 -X GET "https://api.cloudflare.com/client/v4/zones?name=${CFZONE_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
+ZONE_ID=$(echo "$ZONE_RESP" | jq -r '.result[0].id // empty' 2>/dev/null || true)
+if [[ -z "$ZONE_ID" ]]; then
+    echo "[错误] 获取 Zone ID 失败"
+    log_ddns_err "获取 Zone ID 失败 (${CFZONE_NAME})"
+    exit 1
+fi
 
-REC_RESP=$(curl -s -m 10 -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?type=${CFRECORD_TYPE}&name=${CFRECORD_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
-RECORD_ID=$(echo "$REC_RESP" | jq -r '.result[0].id // empty' 2>/dev/null)
+REC_RESP=$(curl -s --connect-timeout 5 -m 10 -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?type=${CFRECORD_TYPE}&name=${CFRECORD_NAME}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json")
+RECORD_ID=$(echo "$REC_RESP" | jq -r '.result[0].id // empty' 2>/dev/null || true)
 
 if [[ -z "$RECORD_ID" ]]; then
     PAYLOAD=$(jq -n --arg t "$CFRECORD_TYPE" --arg n "$CFRECORD_NAME" --arg c "$WAN_IP" '{type:$t, name:$n, content:$c, ttl:120, proxied:false}')
-    UPDATE_RESP=$(curl -s -m 10 -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
+    UPDATE_RESP=$(curl -s --connect-timeout 5 -m 10 -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
 else
-    CUR_TTL=$(echo "$REC_RESP" | jq -r '.result[0].ttl // 120')
-    CUR_PROXIED=$(echo "$REC_RESP" | jq -r '.result[0].proxied // false')
+    CUR_TTL=$(echo "$REC_RESP" | jq -r '.result[0].ttl // 120' 2>/dev/null || echo 120)
+    CUR_PROXIED=$(echo "$REC_RESP" | jq -r '.result[0].proxied // false' 2>/dev/null || echo false)
+    [[ "$CUR_TTL" =~ ^[0-9]+$ ]] || CUR_TTL=120
+    [[ "$CUR_PROXIED" == "true" || "$CUR_PROXIED" == "false" ]] || CUR_PROXIED=false
     PAYLOAD=$(jq -n --arg t "$CFRECORD_TYPE" --arg n "$CFRECORD_NAME" --arg c "$WAN_IP" --argjson ttl "$CUR_TTL" --argjson px "$CUR_PROXIED" '{type:$t, name:$n, content:$c, ttl:$ttl, proxied:$px}')
-    UPDATE_RESP=$(curl -s -m 10 -X PUT "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
+    UPDATE_RESP=$(curl -s --connect-timeout 5 -m 10 -X PUT "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" "${AUTH_HEADERS[@]}" -H "Content-Type: application/json" --data "$PAYLOAD")
 fi
 
 if [[ "$(echo "$UPDATE_RESP" | jq -r '.success // false' 2>/dev/null)" == "true" ]]; then
     echo "$WAN_IP" > "$IP_FILE"
     echo "[成功] DDNS 已同步: ${CFRECORD_NAME} (${CFRECORD_TYPE}) -> ${WAN_IP}"
 else
-    echo "[失败] $(echo "$UPDATE_RESP" | jq -c '.errors // .' 2>/dev/null || echo "$UPDATE_RESP")"
+    ERR_DETAIL=$(echo "$UPDATE_RESP" | jq -c '.errors // .' 2>/dev/null || echo "$UPDATE_RESP")
+    echo "[失败] ${ERR_DETAIL}"
+    log_ddns_err "同步失败 (${CFRECORD_NAME}): ${ERR_DETAIL}"
     exit 1
 fi
 EOF
@@ -3046,7 +3374,7 @@ EOF
                         if /usr/local/sbin/cf-ddns.sh -f; then
                             (crontab -l 2>/dev/null | grep -v "cf-ddns.sh" | grep -v "cf-v4-ddns.sh"; echo "*/2 * * * * /usr/local/sbin/cf-ddns.sh >/dev/null 2>&1") | crontab -
                             audit_log "DDNS_DEPLOY" "host=${cf_host} type=${cf_type}"
-                            echo -e "${GREEN}DDNS 部署完成！${RESET}"
+                            echo -e "${GREEN}DDNS 部署完成！(失败日志将记录至 /var/log/cf-ddns.log)${RESET}"
                         fi
                     else
                         echo -e "${RED}域名格式或密钥不完整！${RESET}"
@@ -3057,9 +3385,11 @@ EOF
                     local remain_cron
                     remain_cron=$(crontab -l 2>/dev/null | grep -v "cf-ddns.sh" | grep -v "cf-v4-ddns.sh" || true)
                     if [[ -n "$remain_cron" ]]; then echo "$remain_cron" | crontab -; else crontab -r 2>/dev/null || true; fi
-                    rm -f /usr/local/sbin/cf-ddns.sh /etc/vps-manager/cf-ddns.env /var/lib/vps-manager/cf_last_* /var/lib/cf_last_* /root/cf-v4-ddns.sh /root/.cf-id* /root/.cf-wan* /root/.cf_last_ipv4* 2>/dev/null || true
+                    rm -f /usr/local/sbin/cf-ddns.sh /etc/vps-manager/cf-ddns.env /var/lib/vps-manager/cf_last_* /var/lib/cf_last_* /var/log/cf-ddns.log /root/cf-v4-ddns.sh /root/.cf-id* /root/.cf-wan* /root/.cf_last_ipv4* 2>/dev/null || true
                     audit_log "DDNS_UNINSTALL" "ok"
                     echo -e "${GREEN}DDNS 已彻底清理。${RESET}"
+                else
+                    continue
                 fi
                 pause_return ;;
 
@@ -3087,8 +3417,13 @@ EOF
                         ensure_nexttrace || { pause_return; continue; }
                         local nt_target=""
                         read -r -p "请输入追踪目标 (IP/域名, 默认 8.8.8.8): " nt_target
+                        nt_target=$(echo "$nt_target" | tr -d '[:space:]')
                         [[ -z "$nt_target" ]] && nt_target="8.8.8.8"
-                        nexttrace "$nt_target"
+                        if [[ "$nt_target" == -* ]]; then
+                            echo -e "${RED}目标格式无效！${RESET}"
+                            pause_return; continue
+                        fi
+                        nexttrace -- "$nt_target"
                         pause_return ;;
                     4)
                         local nt_bin
@@ -3113,11 +3448,19 @@ EOF
                     fi
                     local mtr_target=""
                     read -r -p "请输入监测目标 (默认 8.8.8.8): " mtr_target
+                    mtr_target=$(echo "$mtr_target" | tr -d '[:space:]')
                     [[ -z "$mtr_target" ]] && mtr_target="8.8.8.8"
-                    mtr -r -c 10 "$mtr_target"
+                    if [[ "$mtr_target" == -* ]]; then
+                        echo -e "${RED}目标格式无效！${RESET}"
+                        pause_return; continue
+                    fi
+                    mtr -r -c 10 -- "$mtr_target"
                 elif [[ "$mtr_ch" == "2" ]]; then
-                    apt-get purge -y mtr && apt-get -y autoremove
+                    confirm_action "确认彻底卸载 MTR 吗？" || continue
+                    apt-get purge -y mtr
                     echo -e "${GREEN}已卸载。${RESET}"
+                else
+                    continue
                 fi
                 pause_return ;;
 
@@ -3159,7 +3502,12 @@ EOF
                     fi
                     local tcp_target="" tcp_port=""
                     read -r -p "请输入监测目标 (默认 8.8.8.8): " tcp_target
+                    tcp_target=$(echo "$tcp_target" | tr -d '[:space:]')
                     [[ -z "$tcp_target" ]] && tcp_target="8.8.8.8"
+                    if [[ "$tcp_target" == -* ]]; then
+                        echo -e "${RED}目标格式无效！${RESET}"
+                        pause_return; continue
+                    fi
                     read -r -p "请输入监测端口 (默认 443): " tcp_port
                     [[ -z "$tcp_port" ]] && tcp_port=443
                     if ! is_valid_port "$tcp_port"; then
@@ -3173,6 +3521,8 @@ EOF
                 elif [[ "$tcping_ch" == "2" ]]; then
                     rm -f /usr/local/bin/tcping
                     echo -e "${GREEN}已卸载。${RESET}"
+                else
+                    continue
                 fi
                 pause_return ;;
 
@@ -3202,6 +3552,8 @@ EOF
                     else
                         echo -e "${RED}测速请求失败。${RESET}"
                     fi
+                else
+                    continue
                 fi
                 pause_return ;;
 
@@ -3272,9 +3624,12 @@ install_docker() {
                 if command -v docker >/dev/null 2>&1; then
                     confirm_action "确认升级 Docker 引擎吗 (保留现有 /etc/docker/daemon.json 与 systemd override)？" || continue
                     apt-get update -y && apt-get "${APT_OPTS[@]}" install -y --only-upgrade docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-                    systemctl restart docker
-                    audit_log "DOCKER_UPGRADE" "ok"
-                    echo -e "${GREEN}Docker 升级完成，所有配置均已保留！${RESET}"
+                    if systemctl restart docker >/dev/null 2>&1; then
+                        audit_log "DOCKER_UPGRADE" "ok"
+                        echo -e "${GREEN}Docker 升级完成，所有配置均已保留！${RESET}"
+                    else
+                        echo -e "${RED}Docker 升级后重启失败，请运行 journalctl -u docker 排查！${RESET}"
+                    fi
                 else
                     echo -e "${RED}未检测到 Docker，请先执行选项 1 安装。${RESET}"
                 fi
@@ -3285,7 +3640,6 @@ install_docker() {
                 systemctl stop docker.socket >/dev/null 2>&1 || true
                 apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras || true
                 rm -rf /var/lib/docker /var/lib/containerd /etc/docker /etc/systemd/system/docker.service.d
-                apt-get autoremove -y
                 audit_log "DOCKER_UNINSTALL" "purged_all"
                 echo -e "${GREEN}Docker 已彻底卸载。${RESET}"
                 pause_return ;;
@@ -3468,8 +3822,7 @@ menu_docker_config() {
             bak_json=$(mktemp)
             cp -a "$daemon_file" "$bak_json"
         fi
-        mv "$candidate_json" "$daemon_file"
-        chmod 644 "$daemon_file"
+        atomic_replace_file "$candidate_json" "$daemon_file" 644
         if systemctl restart docker >/dev/null 2>&1; then
             [[ -n "$bak_json" ]] && rm -f "$bak_json"
             return 0
@@ -3688,12 +4041,15 @@ menu_docker_watchtower() {
 }
 
 menu_docker_main() {
+    local dk_ver=""
+    if command -v docker >/dev/null 2>&1; then
+        dk_ver=$(docker -v 2>/dev/null | awk '{print $3}' | tr -d ',' || true)
+    fi
+
     while true; do
         clear
         ui_header "[7] Docker 综合管理"
-        if command -v docker >/dev/null 2>&1; then
-            local dk_ver
-            dk_ver=$(docker -v | awk '{print $3}' | tr -d ',')
+        if [[ -n "$dk_ver" ]]; then
             echo -e " ${BLUE}Docker 状态:${RESET} ${GREEN}正常运行 (v${dk_ver})${RESET}"
         else
             echo -e " ${BLUE}Docker 状态:${RESET} ${RED}未安装${RESET}"
@@ -3710,7 +4066,13 @@ menu_docker_main() {
         read -r -p "请选择操作 [0-5]: " d_main_choice
 
         case "$d_main_choice" in
-            1) install_docker ;;
+            1)
+                install_docker
+                if command -v docker >/dev/null 2>&1; then
+                    dk_ver=$(docker -v 2>/dev/null | awk '{print $3}' | tr -d ',' || true)
+                else
+                    dk_ver=""
+                fi ;;
             2) menu_docker_containers ;;
             3) menu_docker_images ;;
             4) menu_docker_config ;;
@@ -3726,25 +4088,17 @@ menu_docker_main() {
 # ==========================================
 main_menu() {
     while true; do
-        RAM_TOTAL=$(LC_ALL=C free -m | awk '/Mem:/ {printf "%.1f GB", $2/1024}')
-        RAM_USED=$(LC_ALL=C free -m | awk '/Mem:/ {printf "%.1f GB", $3/1024}')
-        SWAP_TOTAL=$(LC_ALL=C free -m | awk '/Swap:/ {printf "%.1f GB", $2/1024}')
-        RAM_INFO="${RAM_USED} / ${RAM_TOTAL} (Swap: ${SWAP_TOTAL})"
+        RAM_INFO=$(LC_ALL=C free -m | awk '/Mem:/ {rt=$2/1024; ru=$3/1024} /Swap:/ {st=$2/1024} END {printf "%.1f GB / %.1f GB (Swap: %.1f GB)", ru, rt, st}')
+        DISK_INFO=$(df -Ph / | awk 'NR==2 {printf "%s / %s (%s)", $3, $2, $5}')
 
-        DISK_TOTAL=$(df -Ph / | awk 'NR==2 {print $2}')
-        DISK_USED=$(df -Ph / | awk 'NR==2 {print $3}')
-        DISK_PCT=$(df -Ph / | awk 'NR==2 {print $5}')
-        DISK_INFO="${DISK_USED} / ${DISK_TOTAL} (${DISK_PCT})"
-
-        local main_w opt6_label="综合测试脚本合集 (NQ / 回程 / 解锁 / TCP)"
-        main_w=$(ui_term_width)
+        local main_w="$UI_TERM_W" opt6_label="综合测试脚本合集 (NQ / 回程 / 解锁 / TCP)"
         if (( main_w >= 68 )); then
             opt6_label="综合测试脚本合集 (NQ / NetQuality / 回程 / 解锁 / TcpQuality)"
         fi
 
         clear
         ui_banner "$SCRIPT_TITLE" "$main_w"
-        echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME} ($(detect_virt_type))${RESET}"
+        echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME} (${VIRT_TYPE})${RESET}"
         echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
         echo -e " ${BLUE}CPU 信息 :${RESET} ${WHITE}${CPU_INFO}${RESET}"
         echo -e " ${BLUE}内存状态 :${RESET} ${WHITE}${RAM_INFO}${RESET}"
@@ -3763,6 +4117,7 @@ main_menu() {
         echo -e "  ${YELLOW}5.${RESET} 内核管理与安全清理 (保留回滚内核)"
         echo -e "  ${YELLOW}6.${RESET} ${opt6_label}"
         echo -e "  ${YELLOW}7.${RESET} Docker 综合管理"
+        echo -e "  ${CYAN}r.${RESET} 刷新公网 IP 与系统状态缓存"
         echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
         echo -e "  ${WHITE}0.${RESET} 退出脚本"
         ui_line "=" "$main_w"
@@ -3777,6 +4132,7 @@ main_menu() {
             5) manage_kernel ;;
             6) run_network_tests ;;
             7) menu_docker_main ;;
+            r|R) load_system_info force ;;
             9)
                 if confirm_danger "警告：即将重启整台生产服务器，所有在线服务和 SSH 会话将中断！"; then
                     audit_log "SYSTEM_REBOOT" "manual_menu"
@@ -3792,6 +4148,9 @@ main_menu() {
 # 启动流程 (绝不静默升级或删内核)
 # ==========================================
 acquire_lock
+VIRT_TYPE=$(detect_virt_type)
+ui_refresh_term_width
+trap 'ui_refresh_term_width' WINCH
 check_kernel_notice
 load_system_info
 main_menu
