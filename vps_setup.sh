@@ -142,6 +142,77 @@ ui_banner() {
     ui_line "=" "$width"
 }
 
+ui_clear() {
+    printf '\033[H\033[2J'
+}
+
+UI_FRAME=""
+
+ui_frame_begin() {
+    UI_FRAME='\033[H\033[2J'
+}
+
+ui_frame_add() {
+    UI_FRAME+="${1:-}\n"
+}
+
+ui_frame_line() {
+    local ch="${1:-=}"
+    local width="${2:-$UI_TERM_W}"
+    (( width > UI_TERM_W )) && width="$UI_TERM_W"
+    local line=""
+    printf -v line '%*s' "$width" ''
+    line=${line// /$ch}
+    UI_FRAME+="${MAGENTA}${line}${RESET}\n"
+}
+
+ui_frame_header() {
+    local title="${1:-}"
+    local width="${2:-$UI_TERM_W}"
+    (( width > UI_TERM_W )) && width="$UI_TERM_W"
+    ui_calc_width "$title"
+    local tw="$UI_W" pad left right l_str="" r_str=""
+    if (( tw + 6 > width )); then
+        ui_frame_line "=" "$width"
+        if (( width > tw )); then
+            left=$(( (width - tw) / 2 ))
+            printf -v l_str '%*s' "$left" ''
+        fi
+        UI_FRAME+="${CYAN}${l_str}${title}${RESET}\n"
+        ui_frame_line "=" "$width"
+        return 0
+    fi
+    pad=$((width - tw - 2))
+    left=$((pad / 2))
+    right=$((pad - left))
+    printf -v l_str '%*s' "$left" ''
+    printf -v r_str '%*s' "$right" ''
+    l_str=${l_str// /=}
+    r_str=${r_str// /=}
+    UI_FRAME+="${MAGENTA}${l_str}${CYAN} ${title} ${MAGENTA}${r_str}${RESET}\n"
+}
+
+ui_frame_banner() {
+    local title="${1:-}"
+    local width="${2:-$UI_TERM_W}"
+    (( width > UI_TERM_W )) && width="$UI_TERM_W"
+    ui_calc_width "$title"
+    local tw="$UI_W" pad left l_str=""
+    if (( width > tw )); then
+        pad=$((width - tw))
+        left=$((pad / 2))
+        printf -v l_str '%*s' "$left" ''
+    fi
+    ui_frame_line "=" "$width"
+    UI_FRAME+="${CYAN}${l_str}${title}${RESET}\n"
+    ui_frame_line "=" "$width"
+}
+
+ui_frame_flush() {
+    printf '%b' "$UI_FRAME"
+    UI_FRAME=""
+}
+
 # ================== 全局路径与状态 ==================
 SCRIPT_TITLE="VPS 综合管理与安全运维工具 (v7.3.1 生产加固版)"
 if [[ -f "${BASH_SOURCE[0]:-}" && -r "${BASH_SOURCE[0]:-}" ]]; then
@@ -354,8 +425,8 @@ detect_virt_type() {
 }
 
 is_container_env() {
-    local v
-    v=$(detect_virt_type)
+    local v="${VIRT_TYPE:-}"
+    [[ -z "$v" ]] && v=$(detect_virt_type)
     [[ "$v" == "lxc" || "$v" == "lxc-libvirt" || "$v" == "openvz" || "$v" == "docker" || "$v" == "podman" || "$v" == "systemd-nspawn" || "$v" == "container" ]]
 }
 
@@ -656,7 +727,7 @@ load_system_info() {
 # 模块 1：系统基础与生产基线设置
 # ==========================================
 setup_hostname() {
-    clear
+    ui_clear
     local cur_hostname new_hostname tmp_hosts
     cur_hostname=$(hostname)
     ui_header "系统主机名 (Hostname) 设置"
@@ -767,35 +838,40 @@ EOF
 
 manage_swap() {
     while true; do
-        clear
-        ui_header "Swap 虚拟内存综合管理"
         local -a swap_lines=()
         mapfile -t swap_lines < <(awk 'NR>1 {print $1, $2, int($3/1024), int($4/1024)}' /proc/swaps 2>/dev/null)
 
-        local cur_swappiness
-        cur_swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo "60")
-        echo -e " ${BLUE}Swappiness 权重:${RESET} ${WHITE}${cur_swappiness}${RESET} (数值越小越优先使用物理内存)"
-        ui_line "-"
+        local cur_swappiness="60"
+        if [[ -r /proc/sys/vm/swappiness ]]; then
+            read -r cur_swappiness < /proc/sys/vm/swappiness 2>/dev/null || cur_swappiness="60"
+        fi
+
+        ui_frame_begin
+        ui_frame_header "Swap 虚拟内存综合管理"
+        ui_frame_add " ${BLUE}Swappiness 权重:${RESET} ${WHITE}${cur_swappiness}${RESET} (数值越小越优先使用物理内存)"
+        ui_frame_line "-"
 
         if [[ ${#swap_lines[@]} -eq 0 ]]; then
-            echo -e " ${YELLOW}当前状态: 系统中未启用任何 Swap 虚拟内存${RESET}"
+            ui_frame_add " ${YELLOW}当前状态: 系统中未启用任何 Swap 虚拟内存${RESET}"
         else
-            echo -e " ${BLUE}序号  路径名称            类型        总大小      已使用${RESET}"
-            local idx=0 line s_name s_type s_size s_used
+            ui_frame_add " ${BLUE}序号  路径名称            类型        总大小      已使用${RESET}"
+            local idx=0 line s_name s_type s_size s_used fmt_line
             for line in "${swap_lines[@]}"; do
                 idx=$((idx+1))
                 read -r s_name s_type s_size s_used <<< "$line"
-                printf "  ${WHITE}%-4s${RESET} %-19s %-11s ${GREEN}%-11s${RESET} ${YELLOW}%s${RESET}\n" "[${idx}]" "$s_name" "$s_type" "${s_size} MB" "${s_used} MB"
+                printf -v fmt_line "  ${WHITE}%-4s${RESET} %-19s %-11s ${GREEN}%-11s${RESET} ${YELLOW}%s${RESET}" "[${idx}]" "$s_name" "$s_type" "${s_size} MB" "${s_used} MB"
+                ui_frame_add "$fmt_line"
             done
         fi
 
-        ui_line "-"
-        echo "  1. 创建 / 修改 Swap 容量 (安全替换模式)"
-        echo "  2. 彻底删除所有 Swap (高危操作需二次确认)"
-        echo "  3. 按序号单独删除指定 Swap 项"
-        echo "  4. 调整 vm.swappiness 参数 (推荐 10)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_line "-"
+        ui_frame_add "  1. 创建 / 修改 Swap 容量 (安全替换模式)"
+        ui_frame_add "  2. 彻底删除所有 Swap (高危操作需二次确认)"
+        ui_frame_add "  3. 按序号单独删除指定 Swap 项"
+        ui_frame_add "  4. 调整 vm.swappiness 参数 (推荐 10)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local sw_choice=""
         read -r -p "请选择操作 [0-4]: " sw_choice
 
@@ -1069,13 +1145,14 @@ update_grub_ipv6_param() {
 
 manage_ipv6() {
     while true; do
-        clear
-        ui_header "系统 IPv6 状态管理"
-        echo "  1. 温和禁用 IPv6 (禁外网/默认，保留 lo 防服务异常)"
-        echo "  2. 彻底禁用 IPv6 (内核 ipv6.disable=1，慎用)"
-        echo "  3. 恢复开启 IPv6 (移除禁用配置 + 自动同步 Shoes)"
-        echo "  0. 返回上一级"
-        ui_line "-"
+        ui_frame_begin
+        ui_frame_header "系统 IPv6 状态管理"
+        ui_frame_add "  1. 温和禁用 IPv6 (禁外网/默认，保留 lo 防服务异常)"
+        ui_frame_add "  2. 彻底禁用 IPv6 (内核 ipv6.disable=1，慎用)"
+        ui_frame_add "  3. 恢复开启 IPv6 (移除禁用配置 + 自动同步 Shoes)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "-"
+        ui_frame_flush
         local ipv6_choice=""
         read -r -p "请选择操作 [0-3]: " ipv6_choice
 
@@ -1133,16 +1210,17 @@ EOF
 
 menu_baseline_init() {
     while true; do
-        clear
-        ui_header "生产基线初始化 (按需显式操作)"
-        echo "  1. 安装基础工具依赖 (curl/wget/socat/jq/cron/gnupg)"
-        echo "  2. 预览并执行系统安全更新 (apt-get upgrade)"
-        echo "  3. 配置 IPv4 优先 (/etc/gai.conf)"
-        echo "  4. 安装并启用 chrony 时间同步 (自动跳过容器)"
-        echo "  5. 启用 BBR + FQ 拥塞控制 (需内核支持)"
-        echo "  6. [仅 Debian] 配置官方 HTTPS Backports 源"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "生产基线初始化 (按需显式操作)"
+        ui_frame_add "  1. 安装基础工具依赖 (curl/wget/socat/jq/cron/gnupg)"
+        ui_frame_add "  2. 预览并执行系统安全更新 (apt-get upgrade)"
+        ui_frame_add "  3. 配置 IPv4 优先 (/etc/gai.conf)"
+        ui_frame_add "  4. 安装并启用 chrony 时间同步 (自动跳过容器)"
+        ui_frame_add "  5. 启用 BBR + FQ 拥塞控制 (需内核支持)"
+        ui_frame_add "  6. [仅 Debian] 配置官方 HTTPS Backports 源"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local b_ch=""
         read -r -p "请选择 [0-6]: " b_ch
         case "$b_ch" in
@@ -1234,14 +1312,15 @@ EOF
 
 menu_system_base() {
     while true; do
-        clear
-        ui_header "[1] 系统基础与基线设置"
-        echo "  1. 修改 系统主机名 (Hostname)"
-        echo "  2. 管理 Swap 虚拟内存 (安全替换 / 删除)"
-        echo "  3. 管理 IPv6 状态 (温和/彻底禁用 / 恢复)"
-        echo "  4. 生产基线初始化 (按需安装工具/安全更新/Chrony/BBR)"
-        echo "  0. 返回主菜单"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "[1] 系统基础与基线设置"
+        ui_frame_add "  1. 修改 系统主机名 (Hostname)"
+        ui_frame_add "  2. 管理 Swap 虚拟内存 (安全替换 / 删除)"
+        ui_frame_add "  3. 管理 IPv6 状态 (温和/彻底禁用 / 恢复)"
+        ui_frame_add "  4. 生产基线初始化 (按需安装工具/安全更新/Chrony/BBR)"
+        ui_frame_add "  0. 返回主菜单"
+        ui_frame_line "="
+        ui_frame_flush
         local choice=""
         read -r -p "请选择 [0-4]: " choice
         case "$choice" in
@@ -1485,7 +1564,7 @@ force_boot_target_kernel() {
 
 collect_running_kernel_protection() {
     local cur_k="${1:-$(uname -r)}"
-    LC_ALL=C dpkg-query -W -f='${Status}\t${Package}\t${Pre-Depends}, ${Depends}\n' 2>/dev/null | awk -F'\t' -v cur_k="$cur_k" '
+    local awk_prog='
         BEGIN {
             core_cand["linux-image-" cur_k] = 1
             core_cand["linux-image-unsigned-" cur_k] = 1
@@ -1497,13 +1576,15 @@ collect_running_kernel_protection() {
             core_cand["linux-cloud-tools-" cur_k] = 1
             core_cand["linux-buildinfo-" cur_k] = 1
         }
-        $1 == "install ok installed" {
-            pkg = $2
+        function record_pkg(pkg, st, ver, raw_deps,    n, i, d, parts) {
+            if (st != "install ok installed" || pkg == "") return
             sub(/:.*/, "", pkg)
             installed[pkg] = 1
-            raw = $3
-            gsub(/\([^)]*\)/, "", raw)
-            n = split(raw, parts, /[,|]/)
+            if (pkg ~ /^linux-(image|headers|virtual|generic|kvm)/) {
+                kpkg_ver[pkg] = ver
+            }
+            gsub(/\([^)]*\)/, "", raw_deps)
+            n = split(raw_deps, parts, /[,|]/)
             for (i = 1; i <= n; i++) {
                 d = parts[i]
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", d)
@@ -1554,11 +1635,43 @@ collect_running_kernel_protection() {
                 }
             }
 
-            for (p in core) print "CORE\t" p
-            for (p in meta) print "META\t" p
-            for (p in dep)  print "DEP\t" p
+            for (p in core)     print "CORE\t" p
+            for (p in meta)     print "META\t" p
+            for (p in dep)      print "DEP\t" p
+            for (p in kpkg_ver) print "KPKG\t" p "\t" kpkg_ver[p]
         }
     '
+
+    if [[ -r /var/lib/dpkg/status ]]; then
+        LC_ALL=C awk -v cur_k="$cur_k" '
+            BEGIN { RS = ""; FS = "\n" }
+            '"$awk_prog"'
+            {
+                pkg = ""; st = ""; ver = ""; raw_deps = ""
+                for (i = 1; i <= NF; i++) {
+                    line = $i
+                    if (line ~ /^Package: /) {
+                        pkg = substr(line, 10)
+                    } else if (line ~ /^Status: /) {
+                        st = substr(line, 9)
+                    } else if (line ~ /^Version: /) {
+                        ver = substr(line, 10)
+                    } else if (line ~ /^Pre-Depends: /) {
+                        raw_deps = (raw_deps == "" ? substr(line, 14) : raw_deps ", " substr(line, 14))
+                    } else if (line ~ /^Depends: /) {
+                        raw_deps = (raw_deps == "" ? substr(line, 10) : raw_deps ", " substr(line, 10))
+                    }
+                }
+                record_pkg(pkg, st, ver, raw_deps)
+            }
+        ' /var/lib/dpkg/status 2>/dev/null
+    else
+        LC_ALL=C dpkg-query -W -f='${Status}\t${Package}\t${Version}\t${Pre-Depends}, ${Depends}\n' 2>/dev/null | \
+            LC_ALL=C awk -F'\t' -v cur_k="$cur_k" '
+                '"$awk_prog"'
+                { record_pkg($2, $1, $3, $4) }
+            '
+    fi
 }
 
 uninstall_specific_kernel() {
@@ -1566,40 +1679,35 @@ uninstall_specific_kernel() {
     CURRENT_KERNEL=$(uname -r)
 
     while true; do
-        clear
-        ui_header "卸载指定内核包 (Pure + 依赖安全保护)"
-        echo -e " ${BLUE}当前运行内核:${RESET} ${GREEN}${CURRENT_KERNEL}${RESET}"
-        ui_line "-"
-
         local -A prot_core=() prot_meta=() prot_dep=()
-        local p_type p_name
-        while IFS=$'\t' read -r p_type p_name; do
+        local -a k_pkgs=() k_vers=()
+        local p_type p_name p_ver
+        while IFS=$'\t' read -r p_type p_name p_ver; do
             [[ -z "$p_name" ]] && continue
             case "$p_type" in
                 CORE) prot_core["$p_name"]=1 ;;
                 META) prot_meta["$p_name"]=1 ;;
                 DEP)  prot_dep["$p_name"]=1 ;;
+                KPKG)
+                    k_pkgs+=("$p_name")
+                    k_vers+=("$p_ver")
+                    ;;
             esac
-        done < <(collect_running_kernel_protection "$CURRENT_KERNEL")
+        done < <(collect_running_kernel_protection "$CURRENT_KERNEL" | sort -t$'\t' -k1,1 -k2,2V)
 
-        local -a k_pkgs=() k_vers=()
-        local st pkg ver
-        while IFS=$'\t' read -r st pkg ver; do
-            [[ "$st" == "install ok installed" ]] || continue
-            pkg="${pkg%%:*}"
-            if [[ "$pkg" =~ ^linux-(image|headers|virtual|generic|kvm) ]]; then
-                k_pkgs+=("$pkg")
-                k_vers+=("$ver")
-            fi
-        done < <(LC_ALL=C dpkg-query -W -f='${Status}\t${Package}\t${Version}\n' 2>/dev/null | sort -t$'\t' -k2,2V)
+        ui_frame_begin
+        ui_frame_header "卸载指定内核包 (Pure + 依赖安全保护)"
+        ui_frame_add " ${BLUE}当前运行内核:${RESET} ${GREEN}${CURRENT_KERNEL}${RESET}"
+        ui_frame_line "-"
 
         if [[ ${#k_pkgs[@]} -eq 0 ]]; then
-            echo -e "${YELLOW}未检测到任何已安装的内核软件包。${RESET}"
+            ui_frame_add "${YELLOW}未检测到任何已安装的内核软件包。${RESET}"
+            ui_frame_flush
             pause_return
             return 0
         fi
 
-        local idx=0 removable_count=0 status_tag
+        local idx=0 removable_count=0 status_tag fmt_line pkg ver
         for (( idx=0; idx<${#k_pkgs[@]}; idx++ )); do
             pkg="${k_pkgs[$idx]}"
             ver="${k_vers[$idx]}"
@@ -1613,15 +1721,18 @@ uninstall_specific_kernel() {
                 status_tag="${YELLOW}[可卸载]${RESET}"
                 removable_count=$((removable_count + 1))
             fi
-            printf "  ${WHITE}%-4s${RESET} %-38s %-14s %b\n" "[$((idx+1))]" "$pkg" "$ver" "$status_tag"
+            printf -v fmt_line "  ${WHITE}%-4s${RESET} %-38s %-14s %b" "[$((idx+1))]" "$pkg" "$ver" "$status_tag"
+            ui_frame_add "$fmt_line"
         done
 
-        ui_line "-"
+        ui_frame_line "-"
         if [[ "$removable_count" -eq 0 ]]; then
-            echo -e "${GREEN}当前系统中所有已安装内核包均为运行内核或其受保护组件，无可安全卸载项。${RESET}"
+            ui_frame_add "${GREEN}当前系统中所有已安装内核包均为运行内核或其受保护组件，无可安全卸载项。${RESET}"
+            ui_frame_flush
             pause_return
             return 0
         fi
+        ui_frame_flush
 
         local sel_idx=""
         read -r -p "请输入要卸载的内核包序号 [1-${#k_pkgs[@]}] (输入 0 返回): " sel_idx
@@ -1918,16 +2029,15 @@ uninstall_specific_kernel() {
 
 manage_kernel() {
     if is_container_env; then
-        clear
-        echo -e "${RED}拦截：当前处于容器环境 ($(detect_virt_type))，容器共享宿主机内核，禁止操作内核包！${RESET}"
+        ui_clear
+        echo -e "${RED}拦截：当前处于容器环境 (${VIRT_TYPE:-$(detect_virt_type)})，容器共享宿主机内核，禁止操作内核包！${RESET}"
         pause_return
         return
     fi
 
-    local SYS_ARCH K_ARCH="amd64" virt_type
-    SYS_ARCH=$(dpkg --print-architecture)
-    [[ "$SYS_ARCH" == "arm64" ]] && K_ARCH="arm64"
-    virt_type=$(detect_virt_type)
+    local arch_cached="${SYS_ARCH:-$(dpkg --print-architecture 2>/dev/null || uname -m)}"
+    local K_ARCH="amd64" virt_type="${VIRT_TYPE:-$(detect_virt_type)}"
+    [[ "$arch_cached" == "arm64" ]] && K_ARCH="arm64"
 
     local DEBIAN_STABLE_PKG="linux-image-cloud-${K_ARCH}"
     if [[ "$virt_type" == "none" ]]; then
@@ -1935,20 +2045,21 @@ manage_kernel() {
     fi
 
     while true; do
-        clear
-        ui_header "[5] 系统内核管理 (虚拟化: ${virt_type})"
+        ui_frame_begin
+        ui_frame_header "[5] 系统内核管理 (虚拟化: ${virt_type})"
         if [[ "$OS_ID" == "debian" ]]; then
-            echo "  1. 安装 稳定版内核 (${DEBIAN_STABLE_PKG})"
-            echo "  2. 安装 Backports 最新内核 (${DEBIAN_STABLE_PKG})"
+            ui_frame_add "  1. 安装 稳定版内核 (${DEBIAN_STABLE_PKG})"
+            ui_frame_add "  2. 安装 Backports 最新内核 (${DEBIAN_STABLE_PKG})"
         else
-            echo "  1. 安装 稳定版内核 (linux-virtual)"
-            echo "  2. 安装 官方 HWE 最新内核"
+            ui_frame_add "  1. 安装 稳定版内核 (linux-virtual)"
+            ui_frame_add "  2. 安装 官方 HWE 最新内核"
         fi
-        echo "  3. 查看 当前已安装内核包"
-        echo "  4. 卸载 指定内核包 (仅非运行内核 / 彻底清理依赖)"
-        echo "  5. 清理 冗余旧内核 (强制保留当前 + 最新备用)"
-        echo "  0. 返回主菜单"
-        ui_line "="
+        ui_frame_add "  3. 查看 当前已安装内核包"
+        ui_frame_add "  4. 卸载 指定内核包 (仅非运行内核 / 彻底清理依赖)"
+        ui_frame_add "  5. 清理 冗余旧内核 (强制保留当前 + 最新备用)"
+        ui_frame_add "  0. 返回主菜单"
+        ui_frame_line "="
+        ui_frame_flush
         local kernel_choice=""
         read -r -p "请选择 [0-5]: " kernel_choice
 
@@ -2045,24 +2156,32 @@ manage_kernel() {
                 local cur_k
                 cur_k=$(uname -r)
                 local -A view_core=() view_meta=()
-                local vt vp
-                while IFS=$'\t' read -r vt vp; do
-                    [[ "$vt" == "CORE" ]] && view_core["$vp"]=1
-                    [[ "$vt" == "META" ]] && view_meta["$vp"]=1
-                done < <(collect_running_kernel_protection "$cur_k")
-                echo -e " ${BLUE}当前运行内核:${RESET} ${GREEN}${cur_k}${RESET}"
-                LC_ALL=C dpkg-query -W -f='${Status}\t${Package}\t${Version}\n' 2>/dev/null \
-                    | awk -F'\t' '$1=="install ok installed" && $2 ~ /^linux-(image|headers|virtual|generic|kvm)/ {sub(/:.*/, "", $2); print $2 "\t" $3}' \
-                    | sort -t$'\t' -k1,1V \
-                    | while IFS=$'\t' read -r vp vv; do
-                        if [[ -n "${view_core[$vp]:-}" ]]; then
-                            printf "  %-42s %-18s %b\n" "$vp" "$vv" "${GREEN}[当前运行]${RESET}"
-                        elif [[ -n "${view_meta[$vp]:-}" ]]; then
-                            printf "  %-42s %-18s %b\n" "$vp" "$vv" "${CYAN}[运行元包]${RESET}"
-                        else
-                            printf "  %-42s %s\n" "$vp" "$vv"
-                        fi
-                    done
+                local -a view_pkgs=() view_vers=()
+                local vt vp vv
+                while IFS=$'\t' read -r vt vp vv; do
+                    [[ -z "$vp" ]] && continue
+                    case "$vt" in
+                        CORE) view_core["$vp"]=1 ;;
+                        META) view_meta["$vp"]=1 ;;
+                        KPKG) view_pkgs+=("$vp"); view_vers+=("$vv") ;;
+                    esac
+                done < <(collect_running_kernel_protection "$cur_k" | sort -t$'\t' -k1,1 -k2,2V)
+
+                local k_out="" fmt_k i
+                k_out+=" ${BLUE}当前运行内核:${RESET} ${GREEN}${cur_k}${RESET}\n"
+                for (( i=0; i<${#view_pkgs[@]}; i++ )); do
+                    vp="${view_pkgs[$i]}"
+                    vv="${view_vers[$i]}"
+                    if [[ -n "${view_core[$vp]:-}" ]]; then
+                        printf -v fmt_k "  %-42s %-18s %b\n" "$vp" "$vv" "${GREEN}[当前运行]${RESET}"
+                    elif [[ -n "${view_meta[$vp]:-}" ]]; then
+                        printf -v fmt_k "  %-42s %-18s %b\n" "$vp" "$vv" "${CYAN}[运行元包]${RESET}"
+                    else
+                        printf -v fmt_k "  %-42s %s\n" "$vp" "$vv"
+                    fi
+                    k_out+="$fmt_k"
+                done
+                printf '%b' "$k_out"
                 pause_return
                 continue ;;
             4) uninstall_specific_kernel; continue ;;
@@ -2116,13 +2235,14 @@ check_kernel_notice() {
 # 模块 3：网络与节点服务 (E-Shoes 审计执行 / Caddy 校验热重载)
 # ==============================================
 run_eshoes() {
-    clear
-    ui_header "E-Shoes 代理节点部署 (生产安全模式)"
-    echo -e "${YELLOW}安全提示：在生产环境直接执行远程第三方脚本存在供应链风险。${RESET}"
-    echo "  1. 使用本地已审计的脚本 (/root/eshoes.sh)"
-    echo "  2. 从 GitHub 拉取并人工复核 SHA256 与源码后再执行"
-    echo "  0. 返回"
-    ui_line "-"
+    ui_frame_begin
+    ui_frame_header "E-Shoes 代理节点部署 (生产安全模式)"
+    ui_frame_add "${YELLOW}安全提示：在生产环境直接执行远程第三方脚本存在供应链风险。${RESET}"
+    ui_frame_add "  1. 使用本地已审计的脚本 (/root/eshoes.sh)"
+    ui_frame_add "  2. 从 GitHub 拉取并人工复核 SHA256 与源码后再执行"
+    ui_frame_add "  0. 返回"
+    ui_frame_line "-"
+    ui_frame_flush
     local es_ch=""
     read -r -p "请选择 [0-2]: " es_ch
     case "$es_ch" in
@@ -2365,28 +2485,30 @@ manage_caddy() {
     fi
 
     while true; do
-        clear
-        ui_header "EasyCaddy 反向代理管理"
         local caddy_status
         caddy_status=$(systemctl is-active caddy 2>/dev/null || true)
+
+        ui_frame_begin
+        ui_frame_header "EasyCaddy 反向代理管理"
         if [[ "$caddy_status" == "active" ]]; then
-            echo -e " ${BLUE}核心组件:${RESET} ${GREEN}已安装且运行中${WHITE}${caddy_ver}${RESET}"
+            ui_frame_add " ${BLUE}核心组件:${RESET} ${GREEN}已安装且运行中${WHITE}${caddy_ver}${RESET}"
         elif check_caddy_installed; then
-            echo -e " ${BLUE}核心组件:${RESET} ${YELLOW}已安装，但服务未运行${WHITE}${caddy_ver}${RESET}"
+            ui_frame_add " ${BLUE}核心组件:${RESET} ${YELLOW}已安装，但服务未运行${WHITE}${caddy_ver}${RESET}"
         else
-            echo -e " ${BLUE}核心组件:${RESET} ${RED}未安装${RESET}"
+            ui_frame_add " ${BLUE}核心组件:${RESET} ${RED}未安装${RESET}"
         fi
 
-        ui_line "-"
-        echo "  1. 一键安装 Caddy"
-        echo "  2. 配置并启用反向代理 (带 validate 校验与热重载)"
-        echo "  3. 查看代理列表与状态"
-        echo "  4. 删除指定的反向代理配置"
-        echo "  5. 重载/重启 Caddy 服务"
-        echo "  6. 更新 Caddy 核心版本"
-        echo "  7. 彻底卸载 Caddy (高危需确认)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_line "-"
+        ui_frame_add "  1. 一键安装 Caddy"
+        ui_frame_add "  2. 配置并启用反向代理 (带 validate 校验与热重载)"
+        ui_frame_add "  3. 查看代理列表与状态"
+        ui_frame_add "  4. 删除指定的反向代理配置"
+        ui_frame_add "  5. 重载/重启 Caddy 服务"
+        ui_frame_add "  6. 更新 Caddy 核心版本"
+        ui_frame_add "  7. 彻底卸载 Caddy (高危需确认)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local caddy_choice=""
         read -r -p "  请选择操作 [0-7]: " caddy_choice
 
@@ -2551,12 +2673,13 @@ EOF
 
 menu_services() {
     while true; do
-        clear
-        ui_header "[2] 网络与节点服务"
-        echo "  1. 部署 E-Shoes 代理节点 (审计安全模式)"
-        echo "  2. 部署 EasyCaddy 反向代理系统"
-        echo "  0. 返回主菜单"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "[2] 网络与节点服务"
+        ui_frame_add "  1. 部署 E-Shoes 代理节点 (审计安全模式)"
+        ui_frame_add "  2. 部署 EasyCaddy 反向代理系统"
+        ui_frame_add "  0. 返回主菜单"
+        ui_frame_line "="
+        ui_frame_flush
         local choice=""
         read -r -p "请选择: " choice
         case "$choice" in
@@ -2573,14 +2696,17 @@ menu_services() {
 # ========================================================
 get_current_ssh_port() {
     local port=""
-    if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    if [[ -r /etc/systemd/system/ssh.socket.d/override.conf ]]; then
+        port=$(awk -F'=' '/^[[:space:]]*ListenStream[[:space:]]*=/ {v=$2} END {gsub(/[[:space:]]/, "", v); if (v ~ /^[0-9]+$/) print v}' /etc/systemd/system/ssh.socket.d/override.conf 2>/dev/null || true)
+    fi
+    if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]] && is_ssh_socket_used; then
         port=$(systemctl show -p Listen ssh.socket 2>/dev/null | grep -oE ':[0-9]+([[:space:]]|$)' | head -n 1 | tr -d ':[:space:]' || true)
     fi
     if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]]; then
-        port=$(sshd -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}' | tr -d '\r\n' || true)
+        port=$(grep -iE "^[[:space:]]*Port[[:space:]]+[0-9]+" /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | head -n 1 | awk '{print $NF}' | tr -d '\r\n' || true)
     fi
     if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]]; then
-        port=$(grep -iE "^[[:space:]]*Port[[:space:]]+[0-9]+" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | head -n 1 | awk '{print $NF}' | tr -d '\r\n' || true)
+        port=$(sshd -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}' | tr -d '\r\n' || true)
     fi
     [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]] && port=22
     echo "$port"
@@ -2729,7 +2855,6 @@ is_ufw_active() {
 
 manage_ufw() {
     while true; do
-        clear
         local ufw_status
         if ! command -v ufw >/dev/null 2>&1; then
             ufw_status="${RED}未安装${RESET}"
@@ -2738,16 +2863,18 @@ manage_ufw() {
         else
             ufw_status="${RED}未启用${RESET}"
         fi
-        ui_header "UFW 防火墙管理"
-        echo -e " ${BLUE}状态:${RESET} $ufw_status"
-        ui_line "-"
-        echo "  1. 安装并安全启用 UFW (启用前扫描对外监听端口)"
-        echo "  2. 放行端口 (Allow)"
-        echo "  3. 封禁端口 (Deny)"
-        echo "  4. 查看与删除规则"
-        echo "  5. 彻底卸载 UFW (高危需确认)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "UFW 防火墙管理"
+        ui_frame_add " ${BLUE}状态:${RESET} $ufw_status"
+        ui_frame_line "-"
+        ui_frame_add "  1. 安装并安全启用 UFW (启用前扫描对外监听端口)"
+        ui_frame_add "  2. 放行端口 (Allow)"
+        ui_frame_add "  3. 封禁端口 (Deny)"
+        ui_frame_add "  4. 查看与删除规则"
+        ui_frame_add "  5. 彻底卸载 UFW (高危需确认)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -2893,18 +3020,19 @@ sys.exit(0 if ip in net else 1)
 manage_fail2ban() {
     local F2B_DROPIN="/etc/fail2ban/jail.d/99-vps-manager-sshd.local"
     while true; do
-        clear
         local f2b_status
         if systemctl is-active fail2ban >/dev/null 2>&1; then f2b_status="${GREEN}运行中${RESET}"; else f2b_status="${RED}未安装/未启用${RESET}"; fi
-        ui_header "Fail2Ban 防爆破"
-        echo -e " ${BLUE}状态:${RESET} $f2b_status"
-        ui_line "-"
-        echo "  1. 安装并启用 SSH 防爆破 (独立 jail.d，不覆写原配置)"
-        echo "  2. 修改 SSH 防爆破参数"
-        echo "  3. 解封 IP 列表"
-        echo "  4. 彻底卸载 Fail2Ban (高危需确认)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "Fail2Ban 防爆破"
+        ui_frame_add " ${BLUE}状态:${RESET} $f2b_status"
+        ui_frame_line "-"
+        ui_frame_add "  1. 安装并启用 SSH 防爆破 (独立 jail.d，不覆写原配置)"
+        ui_frame_add "  2. 修改 SSH 防爆破参数"
+        ui_frame_add "  3. 解封 IP 列表"
+        ui_frame_add "  4. 彻底卸载 Fail2Ban (高危需确认)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -3021,18 +3149,19 @@ get_user_home_dir() {
 
 manage_ssh() {
     while true; do
-        clear
         local CURRENT_SSH_PORT
         CURRENT_SSH_PORT=$(get_current_ssh_port)
-        ui_header "SSH 安全配置"
-        echo -e " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
-        ui_line "-"
-        echo "  1. 修改登录端口 (双端口过渡 + Banner 握手验证)"
-        echo "  2. 生成 ED25519 密钥对 (建议本地生成后导入)"
-        echo "  3. 导入已有公钥 (推荐)"
-        echo "  4. 彻底禁用密码登录 (含公钥校验与自动回滚)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "SSH 安全配置"
+        ui_frame_add " ${BLUE}当前端口:${RESET} ${WHITE}${CURRENT_SSH_PORT}${RESET}"
+        ui_frame_line "-"
+        ui_frame_add "  1. 修改登录端口 (双端口过渡 + Banner 握手验证)"
+        ui_frame_add "  2. 生成 ED25519 密钥对 (建议本地生成后导入)"
+        ui_frame_add "  3. 导入已有公钥 (推荐)"
+        ui_frame_add "  4. 彻底禁用密码登录 (含公钥校验与自动回滚)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local act=""
         read -r -p "  选择: " act
         case "$act" in
@@ -3237,13 +3366,14 @@ manage_ssh() {
 
 menu_security() {
     while true; do
-        clear
-        ui_header "[4] 综合安全防御"
-        echo "  1. 独立管理 UFW 防火墙"
-        echo "  2. 独立管理 Fail2Ban 策略"
-        echo "  3. 管理 SSH 端口与密钥登录"
-        echo "  0. 返回主菜单"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "[4] 综合安全防御"
+        ui_frame_add "  1. 独立管理 UFW 防火墙"
+        ui_frame_add "  2. 独立管理 Fail2Ban 策略"
+        ui_frame_add "  3. 管理 SSH 端口与密钥登录"
+        ui_frame_add "  0. 返回主菜单"
+        ui_frame_line "="
+        ui_frame_flush
         local choice=""
         read -r -p "请选择: " choice
         case "$choice" in
@@ -3265,7 +3395,7 @@ run_remote_audit_script() {
     shift 2
     local -a extra_args=("$@")
 
-    clear
+    ui_clear
     echo -e "${CYAN}--> 即将下载并运行测试脚本 [${name}]${RESET}"
     echo -e "${BLUE}来源:${RESET} ${url}"
     local sec cancel_key=""
@@ -3310,7 +3440,7 @@ run_remote_audit_script() {
 }
 
 run_backtrace_test() {
-    clear
+    ui_clear
     echo -e "${CYAN}--> 即将运行三网回程极速检测 [backtrace]${RESET}"
     local sec cancel_key=""
     for sec in 3 2 1; do
@@ -3361,20 +3491,21 @@ run_backtrace_test() {
 
 run_network_tests() {
     while true; do
-        clear
-        ui_header "[6] 综合测试脚本合集"
-        echo "  1. NodeQuality 综合节点测试"
-        echo "  2. IP 质量与欺诈分数查询 (IPQuality)"
-        echo "  3. 三网网络质量综合体检 (NetQuality)"
-        echo "  4. 三网回程线路极速检测 (backtrace)"
-        echo "  5. 流媒体解锁测试 (含 Ins 状态)"
-        echo "  6. 流媒体解锁测试 (经典版)"
-        echo "  7. 硬盘测速与性能测试 (Aniverse)"
-        echo "  8. 综合压测: YABS"
-        echo "  9. 基础测试: Bench.sh"
-        echo "  10. TCP 质量与网络深度测试 (TcpQuality)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "[6] 综合测试脚本合集"
+        ui_frame_add "  1. NodeQuality 综合节点测试"
+        ui_frame_add "  2. IP 质量与欺诈分数查询 (IPQuality)"
+        ui_frame_add "  3. 三网网络质量综合体检 (NetQuality)"
+        ui_frame_add "  4. 三网回程线路极速检测 (backtrace)"
+        ui_frame_add "  5. 流媒体解锁测试 (含 Ins 状态)"
+        ui_frame_add "  6. 流媒体解锁测试 (经典版)"
+        ui_frame_add "  7. 硬盘测速与性能测试 (Aniverse)"
+        ui_frame_add "  8. 综合压测: YABS"
+        ui_frame_add "  9. 基础测试: Bench.sh"
+        ui_frame_add "  10. TCP 质量与网络深度测试 (TcpQuality)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local test_choice=""
         read -r -p "请选择测试项 [0-10]: " test_choice
 
@@ -3396,16 +3527,17 @@ run_network_tests() {
 }
 
 set_dns() {
-    clear
-    ui_header "DNS 地址修改工具"
-    echo "  1. Google DNS (8.8.8.8, 8.8.4.4)"
-    echo "  2. Cloudflare DNS (1.1.1.1, 1.0.0.1)"
-    echo "  3. 阿里 DNS (223.5.5.5, 223.6.6.6)"
-    echo "  4. 腾讯 DNS (119.29.29.29, 119.28.28.28)"
-    echo "  5. 手动输入自定义 DNS"
-    echo "  6. 恢复系统原有/默认 DNS 配置"
-    echo "  0. 返回上一级"
-    ui_line "-"
+    ui_frame_begin
+    ui_frame_header "DNS 地址修改工具"
+    ui_frame_add "  1. Google DNS (8.8.8.8, 8.8.4.4)"
+    ui_frame_add "  2. Cloudflare DNS (1.1.1.1, 1.0.0.1)"
+    ui_frame_add "  3. 阿里 DNS (223.5.5.5, 223.6.6.6)"
+    ui_frame_add "  4. 腾讯 DNS (119.29.29.29, 119.28.28.28)"
+    ui_frame_add "  5. 手动输入自定义 DNS"
+    ui_frame_add "  6. 恢复系统原有/默认 DNS 配置"
+    ui_frame_add "  0. 返回上一级"
+    ui_frame_line "-"
+    ui_frame_flush
     local dns_choice=""
     read -r -p "请选择 [0-6]: " dns_choice
 
@@ -3501,32 +3633,34 @@ ensure_nexttrace() {
 
 manage_tools() {
     while true; do
-        clear
-        ui_header "[3] 实用工具箱"
-        echo "  1. 测速节点: iperf3 (自定义端口/即开即关)"
-        echo "  2. 简易面板: Docker SpeedTest (端口 2333)"
-        echo "  3. 网络测速: Speedtest (Ookla / LibreSpeed)"
-        echo "  4. 动态域名: Cloudflare DDNS (双栈支持/安全凭据分离)"
-        echo "  5. 路由追踪: nexttrace (一键三网 TCP/ICMP 回程)"
-        echo "  6. 路由监测: mtr"
-        echo "  7. 修改系统 DNS 地址"
-        echo "  8. 端口检测: TCPing"
-        echo "  9. 路由追踪: e-BestTrace"
-        echo "  10. 流量监控: e-Traffic"
-        echo "  11. 网络测速: Cloudflare 测速"
-        echo "  0. 返回主菜单"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "[3] 实用工具箱"
+        ui_frame_add "  1. 测速节点: iperf3 (自定义端口/即开即关)"
+        ui_frame_add "  2. 简易面板: Docker SpeedTest (端口 2333)"
+        ui_frame_add "  3. 网络测速: Speedtest (Ookla / LibreSpeed)"
+        ui_frame_add "  4. 动态域名: Cloudflare DDNS (双栈支持/安全凭据分离)"
+        ui_frame_add "  5. 路由追踪: nexttrace (一键三网 TCP/ICMP 回程)"
+        ui_frame_add "  6. 路由监测: mtr"
+        ui_frame_add "  7. 修改系统 DNS 地址"
+        ui_frame_add "  8. 端口检测: TCPing"
+        ui_frame_add "  9. 路由追踪: e-BestTrace"
+        ui_frame_add "  10. 流量监控: e-Traffic"
+        ui_frame_add "  11. 网络测速: Cloudflare 测速"
+        ui_frame_add "  0. 返回主菜单"
+        ui_frame_line "="
+        ui_frame_flush
         local tool_choice=""
         read -r -p "请选择操作 [0-11]: " tool_choice
 
         case "$tool_choice" in
             1)
-                clear
-                ui_header "iperf3 测速服务端"
-                echo "  1. 开启测速模式 (测试完自动关闭)"
-                echo "  2. 彻底卸载 iperf3"
-                echo "  0. 返回上一级"
-                ui_line "-"
+                ui_frame_begin
+                ui_frame_header "iperf3 测速服务端"
+                ui_frame_add "  1. 开启测速模式 (测试完自动关闭)"
+                ui_frame_add "  2. 彻底卸载 iperf3"
+                ui_frame_add "  0. 返回上一级"
+                ui_frame_line "-"
+                ui_frame_flush
                 local ip_ch=""
                 read -r -p "请选择: " ip_ch
                 if [[ "$ip_ch" == "1" ]]; then
@@ -3570,7 +3704,7 @@ manage_tools() {
                     }
                     trap cleanup_iperf3 INT TERM HUP EXIT
 
-                    clear
+                    ui_clear
                     echo -e "${GREEN}iperf3 服务端已启动！客户端: iperf3 -c ${PUBLIC_IPV4} -p ${iperf_port}${RESET}"
                     echo -e "${CYAN}输入 [q] / [0] 或按 [Ctrl+C] 停止并回收临时规则...${RESET}"
                     while [[ "$iperf_stop" -eq 0 ]]; do
@@ -3620,13 +3754,14 @@ manage_tools() {
                 pause_return ;;
 
             3)
-                clear
-                ui_header "Speedtest 绿色免安装版 (安全模式)"
-                echo "  1. 立即运行测试 (IPv4 出口)"
-                echo "  2. 强制使用 IPv6 运行测试"
-                echo "  3. 清理临时测速文件"
-                echo "  0. 返回上一级"
-                ui_line "-"
+                ui_frame_begin
+                ui_frame_header "Speedtest 绿色免安装版 (安全模式)"
+                ui_frame_add "  1. 立即运行测试 (IPv4 出口)"
+                ui_frame_add "  2. 强制使用 IPv6 运行测试"
+                ui_frame_add "  3. 清理临时测速文件"
+                ui_frame_add "  0. 返回上一级"
+                ui_frame_line "-"
+                ui_frame_flush
                 local sp_ch=""
                 read -r -p "请选择: " sp_ch
                 if [[ "$sp_ch" == "1" || "$sp_ch" == "2" ]]; then
@@ -3698,13 +3833,14 @@ manage_tools() {
                 pause_return ;;
 
             4)
-                clear
-                ui_header "Cloudflare DDNS 管理 (双栈安全版)"
-                echo "  1. 部署/更新 DDNS (凭据分离 / 支持 A 与 AAAA)"
-                echo "  2. 立即手动强制同步"
-                echo "  3. 彻底卸载 DDNS"
-                echo "  0. 返回上一级"
-                ui_line "-"
+                ui_frame_begin
+                ui_frame_header "Cloudflare DDNS 管理 (双栈安全版)"
+                ui_frame_add "  1. 部署/更新 DDNS (凭据分离 / 支持 A 与 AAAA)"
+                ui_frame_add "  2. 立即手动强制同步"
+                ui_frame_add "  3. 彻底卸载 DDNS"
+                ui_frame_add "  0. 返回上一级"
+                ui_frame_line "-"
+                ui_frame_flush
                 local ddns_ch=""
                 read -r -p "请选择: " ddns_ch
                 if [[ "$ddns_ch" == "1" ]]; then
@@ -3852,14 +3988,15 @@ EOF
                 pause_return ;;
 
             5)
-                clear
-                ui_header "NextTrace 智能路由追踪"
-                echo "  1. 一键三网 TCP 回程 (nexttrace -T --fast-trace)"
-                echo "  2. 一键三网 ICMP 回程追踪 (nexttrace --fast-trace)"
-                echo "  3. 自定义目标路由追踪 (IP / 域名)"
-                echo "  4. 彻底卸载 NextTrace"
-                echo "  0. 返回"
-                ui_line "-"
+                ui_frame_begin
+                ui_frame_header "NextTrace 智能路由追踪"
+                ui_frame_add "  1. 一键三网 TCP 回程 (nexttrace -T --fast-trace)"
+                ui_frame_add "  2. 一键三网 ICMP 回程追踪 (nexttrace --fast-trace)"
+                ui_frame_add "  3. 自定义目标路由追踪 (IP / 域名)"
+                ui_frame_add "  4. 彻底卸载 NextTrace"
+                ui_frame_add "  0. 返回"
+                ui_frame_line "-"
+                ui_frame_flush
                 local nt_ch=""
                 read -r -p "请选择 [0-4]: " nt_ch
                 case "$nt_ch" in
@@ -3893,11 +4030,12 @@ EOF
                 esac ;;
 
             6)
-                clear
-                ui_header "MTR 路由监控"
-                echo "  1. 运行监控测试"
-                echo "  2. 彻底卸载 MTR"
-                echo "  0. 返回"
+                ui_frame_begin
+                ui_frame_header "MTR 路由监控"
+                ui_frame_add "  1. 运行监控测试"
+                ui_frame_add "  2. 彻底卸载 MTR"
+                ui_frame_add "  0. 返回"
+                ui_frame_flush
                 local mtr_ch=""
                 read -r -p "请选择: " mtr_ch
                 if [[ "$mtr_ch" == "1" ]]; then
@@ -3925,11 +4063,12 @@ EOF
             7) set_dns ;;
 
             8)
-                clear
-                ui_header "TCPING 端口检测"
-                echo "  1. 运行端口测试"
-                echo "  2. 彻底卸载 TCPING"
-                echo "  0. 返回"
+                ui_frame_begin
+                ui_frame_header "TCPING 端口检测"
+                ui_frame_add "  1. 运行端口测试"
+                ui_frame_add "  2. 彻底卸载 TCPING"
+                ui_frame_add "  0. 返回"
+                ui_frame_flush
                 local tcping_ch=""
                 read -r -p "请选择: " tcping_ch
                 if [[ "$tcping_ch" == "1" ]]; then
@@ -3988,11 +4127,12 @@ EOF
             10) run_remote_audit_script "e-Traffic" "https://raw.githubusercontent.com/xtonly/e-Traffic/refs/heads/main/eTraffic.sh" ;;
 
             11)
-                clear
-                ui_header "Cloudflare 测速模块"
-                echo "  1. 容器无痕运行 CLI 版"
-                echo "  2. 原生 Bash 下载测速 (100MB)"
-                echo "  0. 返回"
+                ui_frame_begin
+                ui_frame_header "Cloudflare 测速模块"
+                ui_frame_add "  1. 容器无痕运行 CLI 版"
+                ui_frame_add "  2. 原生 Bash 下载测速 (100MB)"
+                ui_frame_add "  0. 返回"
+                ui_frame_flush
                 local cfspeed_ch=""
                 read -r -p "请选择: " cfspeed_ch
                 if [[ "$cfspeed_ch" == "1" ]]; then
@@ -4054,13 +4194,14 @@ install_docker_official_apt() {
 
 install_docker() {
     while true; do
-        clear
-        ui_header "Docker 引擎部署与安全维护"
-        echo "  1. 部署 Docker 引擎 (官方 GPG 签名 APT 仓库)"
-        echo "  2. 安全升级 Docker 引擎 (保留 daemon.json 与服务配置)"
-        echo "  3. 彻底卸载 Docker 及清理所有容器数据 (高危需确认)"
-        echo "  0. 返回上一级"
-        ui_line "-"
+        ui_frame_begin
+        ui_frame_header "Docker 引擎部署与安全维护"
+        ui_frame_add "  1. 部署 Docker 引擎 (官方 GPG 签名 APT 仓库)"
+        ui_frame_add "  2. 安全升级 Docker 引擎 (保留 daemon.json 与服务配置)"
+        ui_frame_add "  3. 彻底卸载 Docker 及清理所有容器数据 (高危需确认)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "-"
+        ui_frame_flush
         local docker_ch=""
         read -r -p "请选择 [0-3]: " docker_ch
 
@@ -4108,21 +4249,30 @@ install_docker() {
 
 menu_docker_containers() {
     while true; do
-        clear
-        ui_header "容器操作管理"
-        if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
-        echo -e "  ${YELLOW}--> 当前运行的容器列表：${RESET}"
-        docker ps --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"
-        ui_line "-"
-        echo "  1. 启动指定容器"
-        echo "  2. 停止指定容器"
-        echo "  3. 重启指定容器"
-        echo "  4. 删除容器 (需二次确认)"
-        echo "  5. 进入容器 (exec bash/sh)"
-        echo "  6. 查看容器日志 (logs)"
-        echo "  7. 安全更新容器 (Compose 滚动 / Digest 检查)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        if ! command -v docker >/dev/null 2>&1; then
+            ui_clear
+            echo -e "${RED}未检测到 Docker！${RESET}"
+            sleep 2
+            return
+        fi
+        local ps_out=""
+        ps_out=$(docker ps --format "table {{.ID}}\t{{.Names}}\t{{.Status}}" 2>/dev/null || true)
+
+        ui_frame_begin
+        ui_frame_header "容器操作管理"
+        ui_frame_add "  ${YELLOW}--> 当前运行的容器列表：${RESET}"
+        [[ -n "$ps_out" ]] && ui_frame_add "$ps_out"
+        ui_frame_line "-"
+        ui_frame_add "  1. 启动指定容器"
+        ui_frame_add "  2. 停止指定容器"
+        ui_frame_add "  3. 重启指定容器"
+        ui_frame_add "  4. 删除容器 (需二次确认)"
+        ui_frame_add "  5. 进入容器 (exec bash/sh)"
+        ui_frame_add "  6. 查看容器日志 (logs)"
+        ui_frame_add "  7. 安全更新容器 (Compose 滚动 / Digest 检查)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local c_choice="" cids=""
         local -a cid_arr=()
         read -r -p "请选择操作 [0-7]: " c_choice
@@ -4225,17 +4375,26 @@ menu_docker_containers() {
 
 menu_docker_images() {
     while true; do
-        clear
-        ui_header "镜像与安全清理管理"
-        if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
-        echo -e "  ${YELLOW}--> 本地镜像列表：${RESET}"
-        docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}"
-        ui_line "-"
-        echo "  1. 删除指定镜像"
-        echo "  2. 清理无用镜像/容器/缓存 (保留全部 Volume 卷)"
-        echo "  3. 清理孤立数据卷 (高危：先列清单 + 独立二次确认)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        if ! command -v docker >/dev/null 2>&1; then
+            ui_clear
+            echo -e "${RED}未检测到 Docker！${RESET}"
+            sleep 2
+            return
+        fi
+        local img_out=""
+        img_out=$(docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}" 2>/dev/null || true)
+
+        ui_frame_begin
+        ui_frame_header "镜像与安全清理管理"
+        ui_frame_add "  ${YELLOW}--> 本地镜像列表：${RESET}"
+        [[ -n "$img_out" ]] && ui_frame_add "$img_out"
+        ui_frame_line "-"
+        ui_frame_add "  1. 删除指定镜像"
+        ui_frame_add "  2. 清理无用镜像/容器/缓存 (保留全部 Volume 卷)"
+        ui_frame_add "  3. 清理孤立数据卷 (高危：先列清单 + 独立二次确认)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local i_choice=""
         read -r -p "请选择操作 [0-3]: " i_choice
 
@@ -4296,30 +4455,56 @@ menu_docker_config() {
     }
 
     while true; do
-        clear
-        ui_header "Docker 守护进程安全配置"
-        if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
-        if ! command -v jq >/dev/null 2>&1; then echo -e "${RED}需先安装 jq 工具 (菜单 1->4)！${RESET}"; pause_return; return; fi
+        if ! command -v docker >/dev/null 2>&1; then
+            ui_clear
+            echo -e "${RED}未检测到 Docker！${RESET}"
+            sleep 2
+            return
+        fi
+        if ! command -v jq >/dev/null 2>&1; then
+            ui_clear
+            echo -e "${RED}需先安装 jq 工具 (菜单 1->4)！${RESET}"
+            pause_return
+            return
+        fi
 
         local current_mirrors="" ipv6_status="false" log_driver="default"
         if [[ -f "$daemon_file" ]]; then
-            current_mirrors=$(jq -r '.["registry-mirrors"] // [] | join("\n    ")' "$daemon_file" 2>/dev/null || true)
-            ipv6_status=$(jq -r '.ipv6 // false' "$daemon_file" 2>/dev/null || echo "false")
-            log_driver=$(jq -r '.["log-driver"] // "default"' "$daemon_file" 2>/dev/null || echo "default")
+            local jq_out=""
+            jq_out=$(jq -r '[
+                ((.["registry-mirrors"] // []) | join(" | ")),
+                ((.ipv6 // false) | tostring),
+                (.["log-driver"] // "default")
+            ] | @tsv' "$daemon_file" 2>/dev/null || true)
+            if [[ -n "$jq_out" ]]; then
+                IFS=$'\t' read -r current_mirrors ipv6_status log_driver <<< "$jq_out"
+                current_mirrors="${current_mirrors// | /$'\n    '}"
+            fi
         fi
 
-        echo -e " ${BLUE}当前加速器:${RESET}"
-        [[ -n "$current_mirrors" ]] && echo -e "${GREEN}    $current_mirrors${RESET}" || echo -e "${WHITE}    未配置${RESET}"
-        echo -e " ${BLUE}IPv6 状态 :${RESET} $(if [[ "$ipv6_status" == "true" ]]; then echo -e "${GREEN}已启用${RESET}"; else echo -e "${YELLOW}未启用${RESET}"; fi)"
-        echo -e " ${BLUE}日志驱动  :${RESET} ${WHITE}${log_driver}${RESET}"
-        ui_line "-"
-        echo "  1. 添加全局镜像加速器 (立即验证重启)"
-        echo "  2. 清空所有镜像加速器"
-        echo "  3. 启用 Docker 内部 IPv6 支持 (严格 CIDR 校验)"
-        echo "  4. 禁用 Docker 内部 IPv6 支持"
-        echo "  5. 开启容器日志轮转 (json-file 50m x 3)"
-        echo "  0. 返回上一级"
-        ui_line "="
+        ui_frame_begin
+        ui_frame_header "Docker 守护进程安全配置"
+        ui_frame_add " ${BLUE}当前加速器:${RESET}"
+        if [[ -n "$current_mirrors" ]]; then
+            ui_frame_add "${GREEN}    $current_mirrors${RESET}"
+        else
+            ui_frame_add "${WHITE}    未配置${RESET}"
+        fi
+        if [[ "$ipv6_status" == "true" ]]; then
+            ui_frame_add " ${BLUE}IPv6 状态 :${RESET} ${GREEN}已启用${RESET}"
+        else
+            ui_frame_add " ${BLUE}IPv6 状态 :${RESET} ${YELLOW}未启用${RESET}"
+        fi
+        ui_frame_add " ${BLUE}日志驱动  :${RESET} ${WHITE}${log_driver}${RESET}"
+        ui_frame_line "-"
+        ui_frame_add "  1. 添加全局镜像加速器 (立即验证重启)"
+        ui_frame_add "  2. 清空所有镜像加速器"
+        ui_frame_add "  3. 启用 Docker 内部 IPv6 支持 (严格 CIDR 校验)"
+        ui_frame_add "  4. 禁用 Docker 内部 IPv6 支持"
+        ui_frame_add "  5. 开启容器日志轮转 (json-file 50m x 3)"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local conf_choice=""
         read -r -p "请选择操作 [0-5]: " conf_choice
 
@@ -4434,25 +4619,35 @@ menu_docker_config() {
 
 menu_docker_watchtower() {
     while true; do
-        clear
-        ui_header "Watchtower 自动更新管理"
-        if ! command -v docker >/dev/null 2>&1; then echo -e "${RED}未检测到 Docker！${RESET}"; sleep 2; return; fi
-
-        local watchtower_id wt_status
-        watchtower_id=$(docker ps -a --filter "name=^/watchtower$" --format "{{.ID}}" || true)
-        if [[ -n "$watchtower_id" ]]; then
-            wt_status=$(docker ps -a --filter "name=^/watchtower$" --format "{{.Status}}")
-            echo -e " ${BLUE}运行状态:${RESET} ${GREEN}已部署 (${wt_status})${RESET}"
-        else
-            echo -e " ${BLUE}运行状态:${RESET} ${YELLOW}未部署${RESET}"
+        if ! command -v docker >/dev/null 2>&1; then
+            ui_clear
+            echo -e "${RED}未检测到 Docker！${RESET}"
+            sleep 2
+            return
         fi
 
-        ui_line "-"
-        echo "  1. 部署安全自动更新 (强制 --label-enable 模式)"
-        echo "  2. 删除 Watchtower"
-        echo "  3. 查看 Watchtower 日志"
-        echo "  0. 返回上一级"
-        ui_line "="
+        local watchtower_id="" wt_status="" wt_line=""
+        wt_line=$(docker ps -a --filter "name=^/watchtower$" --format "{{.ID}}\t{{.Status}}" 2>/dev/null | head -n 1 || true)
+        if [[ -n "$wt_line" ]]; then
+            watchtower_id="${wt_line%%$'\t'*}"
+            wt_status="${wt_line#*$'\t'}"
+        fi
+
+        ui_frame_begin
+        ui_frame_header "Watchtower 自动更新管理"
+        if [[ -n "$watchtower_id" ]]; then
+            ui_frame_add " ${BLUE}运行状态:${RESET} ${GREEN}已部署 (${wt_status})${RESET}"
+        else
+            ui_frame_add " ${BLUE}运行状态:${RESET} ${YELLOW}未部署${RESET}"
+        fi
+
+        ui_frame_line "-"
+        ui_frame_add "  1. 部署安全自动更新 (强制 --label-enable 模式)"
+        ui_frame_add "  2. 删除 Watchtower"
+        ui_frame_add "  3. 查看 Watchtower 日志"
+        ui_frame_add "  0. 返回上一级"
+        ui_frame_line "="
+        ui_frame_flush
         local wt_choice=""
         read -r -p "请选择操作 [0-3]: " wt_choice
 
@@ -4505,21 +4700,22 @@ menu_docker_main() {
     fi
 
     while true; do
-        clear
-        ui_header "[7] Docker 综合管理"
+        ui_frame_begin
+        ui_frame_header "[7] Docker 综合管理"
         if [[ -n "$dk_ver" ]]; then
-            echo -e " ${BLUE}Docker 状态:${RESET} ${GREEN}正常运行 (v${dk_ver})${RESET}"
+            ui_frame_add " ${BLUE}Docker 状态:${RESET} ${GREEN}正常运行 (v${dk_ver})${RESET}"
         else
-            echo -e " ${BLUE}Docker 状态:${RESET} ${RED}未安装${RESET}"
+            ui_frame_add " ${BLUE}Docker 状态:${RESET} ${RED}未安装${RESET}"
         fi
-        ui_line "-"
-        echo "  1. 引擎管理: Docker 官方 APT 部署 / 安全升级 / 卸载"
-        echo "  2. 容器管家: 启停 / 日志 / Compose 安全更新"
-        echo "  3. 镜像清理: 删镜像 / 安全清理 / 孤立卷清理"
-        echo "  4. 守护配置: 加速器 / IPv6 (CIDR 校验) / 日志轮转"
-        echo "  5. 自动维护: Watchtower (--label-enable 安全模式)"
-        echo "  0. 返回主菜单"
-        ui_line "="
+        ui_frame_line "-"
+        ui_frame_add "  1. 引擎管理: Docker 官方 APT 部署 / 安全升级 / 卸载"
+        ui_frame_add "  2. 容器管家: 启停 / 日志 / Compose 安全更新"
+        ui_frame_add "  3. 镜像清理: 删镜像 / 安全清理 / 孤立卷清理"
+        ui_frame_add "  4. 守护配置: 加速器 / IPv6 (CIDR 校验) / 日志轮转"
+        ui_frame_add "  5. 自动维护: Watchtower (--label-enable 安全模式)"
+        ui_frame_add "  0. 返回主菜单"
+        ui_frame_line "="
+        ui_frame_flush
         local d_main_choice=""
         read -r -p "请选择操作 [0-5]: " d_main_choice
 
@@ -4546,7 +4742,15 @@ menu_docker_main() {
 # ==========================================
 main_menu() {
     while true; do
-        RAM_INFO=$(LC_ALL=C free -m | awk '/Mem:/ {rt=$2/1024; ru=$3/1024} /Swap:/ {st=$2/1024} END {printf "%.1f GB / %.1f GB (Swap: %.1f GB)", ru, rt, st}')
+        RAM_INFO=$(awk '
+            /^MemTotal:/     { mt = $2 }
+            /^MemAvailable:/ { ma = $2 }
+            /^SwapTotal:/    { st = $2 }
+            END {
+                mu = (mt > ma ? mt - ma : 0)
+                printf "%.1f GB / %.1f GB (Swap: %.1f GB)", mu / 1048576, mt / 1048576, st / 1048576
+            }
+        ' /proc/meminfo 2>/dev/null || echo "unknown")
         DISK_INFO=$(df -Ph / | awk 'NR==2 {printf "%s / %s (%s)", $3, $2, $5}')
 
         local main_w="$UI_TERM_W" opt6_label="综合测试脚本合集 (NQ / 回程 / 解锁 / TCP)"
@@ -4554,31 +4758,32 @@ main_menu() {
             opt6_label="综合测试脚本合集 (NQ / NetQuality / 回程 / 解锁 / TcpQuality)"
         fi
 
-        clear
-        ui_banner "$SCRIPT_TITLE" "$main_w"
-        echo -e " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME} (${VIRT_TYPE})${RESET}"
-        echo -e " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
-        echo -e " ${BLUE}CPU 信息 :${RESET} ${WHITE}${CPU_INFO}${RESET}"
-        echo -e " ${BLUE}内存状态 :${RESET} ${WHITE}${RAM_INFO}${RESET}"
-        echo -e " ${BLUE}硬盘占用 :${RESET} ${WHITE}${DISK_INFO}${RESET}"
-        ui_line "-" "$main_w"
-        echo -e " ${BLUE}内网 IPv4:${RESET} ${WHITE}${LOCAL_IP_STR}${RESET}"
-        echo -e " ${BLUE}公网 IPv4:${RESET} ${GREEN}${PUBLIC_IPV4}${RESET}"
-        echo -e " ${BLUE}公网 IPv6:${RESET} ${GREEN}${PUBLIC_IPV6}${RESET}"
-        echo -e " ${BLUE}网络 ASN :${RESET} ${WHITE}${IP_ASN}${RESET}"
-        echo -e " ${BLUE}地理位置 :${RESET} ${WHITE}${IP_LOC}${RESET}"
-        ui_line "-" "$main_w"
-        echo -e "  ${YELLOW}1.${RESET} 系统基础与基线设置 (主机名 / Swap / IPv6 / 基线)"
-        echo -e "  ${YELLOW}2.${RESET} 节点创建与反代 (E-Shoes / EasyCaddy)"
-        echo -e "  ${YELLOW}3.${RESET} 实用工具箱 (测速 / DDNS / DNS / 网络探针)"
-        echo -e "  ${YELLOW}4.${RESET} 综合安全防御配置 (UFW / Fail2Ban / SSH)"
-        echo -e "  ${YELLOW}5.${RESET} 内核管理与安全清理 (保留回滚内核)"
-        echo -e "  ${YELLOW}6.${RESET} ${opt6_label}"
-        echo -e "  ${YELLOW}7.${RESET} Docker 综合管理"
-        echo -e "  ${CYAN}r.${RESET} 刷新公网 IP 与系统状态缓存"
-        echo -e "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
-        echo -e "  ${WHITE}0.${RESET} 退出脚本"
-        ui_line "=" "$main_w"
+        ui_frame_begin
+        ui_frame_banner "$SCRIPT_TITLE" "$main_w"
+        ui_frame_add " ${BLUE}系统环境 :${RESET} ${WHITE}${SYS_PRETTY_NAME} (${VIRT_TYPE})${RESET}"
+        ui_frame_add " ${BLUE}当前内核 :${RESET} ${WHITE}${KERNEL_DISPLAY}${RESET}"
+        ui_frame_add " ${BLUE}CPU 信息 :${RESET} ${WHITE}${CPU_INFO}${RESET}"
+        ui_frame_add " ${BLUE}内存状态 :${RESET} ${WHITE}${RAM_INFO}${RESET}"
+        ui_frame_add " ${BLUE}硬盘占用 :${RESET} ${WHITE}${DISK_INFO}${RESET}"
+        ui_frame_line "-" "$main_w"
+        ui_frame_add " ${BLUE}内网 IPv4:${RESET} ${WHITE}${LOCAL_IP_STR}${RESET}"
+        ui_frame_add " ${BLUE}公网 IPv4:${RESET} ${GREEN}${PUBLIC_IPV4}${RESET}"
+        ui_frame_add " ${BLUE}公网 IPv6:${RESET} ${GREEN}${PUBLIC_IPV6}${RESET}"
+        ui_frame_add " ${BLUE}网络 ASN :${RESET} ${WHITE}${IP_ASN}${RESET}"
+        ui_frame_add " ${BLUE}地理位置 :${RESET} ${WHITE}${IP_LOC}${RESET}"
+        ui_frame_line "-" "$main_w"
+        ui_frame_add "  ${YELLOW}1.${RESET} 系统基础与基线设置 (主机名 / Swap / IPv6 / 基线)"
+        ui_frame_add "  ${YELLOW}2.${RESET} 节点创建与反代 (E-Shoes / EasyCaddy)"
+        ui_frame_add "  ${YELLOW}3.${RESET} 实用工具箱 (测速 / DDNS / DNS / 网络探针)"
+        ui_frame_add "  ${YELLOW}4.${RESET} 综合安全防御配置 (UFW / Fail2Ban / SSH)"
+        ui_frame_add "  ${YELLOW}5.${RESET} 内核管理与安全清理 (保留回滚内核)"
+        ui_frame_add "  ${YELLOW}6.${RESET} ${opt6_label}"
+        ui_frame_add "  ${YELLOW}7.${RESET} Docker 综合管理"
+        ui_frame_add "  ${CYAN}r.${RESET} 刷新公网 IP 与系统状态缓存"
+        ui_frame_add "  ${RED}9.${RESET} 重启服务器 (Reboot，按 Y 确认)"
+        ui_frame_add "  ${WHITE}0.${RESET} 退出脚本"
+        ui_frame_line "=" "$main_w"
+        ui_frame_flush
 
         local choice=""
         read -r -p "  请输入选项: " choice
@@ -4607,6 +4812,7 @@ main_menu() {
 # ==========================================
 acquire_lock
 VIRT_TYPE=$(detect_virt_type)
+SYS_ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
 ui_refresh_term_width
 trap 'ui_refresh_term_width' WINCH
 check_kernel_notice
